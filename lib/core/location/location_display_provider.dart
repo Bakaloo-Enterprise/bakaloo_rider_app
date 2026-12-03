@@ -1,25 +1,21 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:http/http.dart' as http;
 
 import '../maps/geo_point.dart';
+import '../providers.dart' show olaMapsServiceProvider;
 import 'rider_location_provider.dart';
 
 /// Holds the human-readable area name and raw coordinates for the
 /// rider's current position.
 @immutable
 class LocationDisplay {
-  const LocationDisplay({
-    required this.position,
-    this.areaName,
-  });
+  const LocationDisplay({required this.position, this.areaName});
 
   final GeoPoint position;
 
-  /// Reverse-geocoded area name from OSM Nominatim, e.g.
+  /// Reverse-geocoded area name from Ola Maps, e.g.
   /// "Bow Bazar, Kolkata, West Bengal".
   /// Null while the lookup is in progress or if it failed.
   final String? areaName;
@@ -34,120 +30,60 @@ class LocationDisplay {
   int get hashCode => Object.hash(position, areaName);
 }
 
-/// Watches [riderLocationNotifierProvider] and reverse-geocodes the
-/// position via OSM Nominatim (free, no API key).
-///
-/// Debounces lookups to at most once every 30 seconds so we don't
-/// hammer the public endpoint on every GPS tick.
+/// Resolves the rider's current area through Bakaloo's Ola Maps proxy.
 class LocationDisplayNotifier extends AsyncNotifier<LocationDisplay?> {
-  static const Duration _debounce = Duration(seconds: 30);
-  static const String _userAgent = 'bakaloo-rider-app/0.1.0';
+  static const _lookupInterval = Duration(seconds: 30);
 
-  GeoPoint? _lastGeocoded;
   DateTime? _lastLookupAt;
-  http.Client? _client;
+  String? _areaName;
 
   @override
-  Future<LocationDisplay?> build() async {
-    _client = http.Client();
-    ref.onDispose(() => _client?.close());
-
-    // Watch the rider location notifier.
-    final ValueNotifier<GeoPoint?> notifier =
-        ref.watch(riderLocationNotifierProvider);
-
-    // Listen for changes.
+  LocationDisplay? build() {
+    final notifier = ref.watch(riderLocationNotifierProvider);
     notifier.addListener(_onPositionChanged);
     ref.onDispose(() => notifier.removeListener(_onPositionChanged));
-
-    // Seed with current value.
-    final GeoPoint? current = notifier.value;
-    if (current != null) {
-      return _buildDisplay(current);
-    }
-    return null;
+    final current = notifier.value;
+    if (current == null) return null;
+    scheduleMicrotask(() {
+      if (ref.mounted) _onPositionChanged();
+    });
+    return LocationDisplay(position: current);
   }
 
   void _onPositionChanged() {
-    final GeoPoint? pos =
-        ref.read(riderLocationNotifierProvider).value;
-    if (pos == null) return;
-    // Debounce: skip if we geocoded this position recently.
-    final DateTime now = DateTime.now();
-    final DateTime? last = _lastLookupAt;
-    if (last != null && now.difference(last) < _debounce) {
-      // Still update the position even if we skip the geocode.
-      final LocationDisplay? prev = state.value;
-      state = AsyncData<LocationDisplay?>(
-        LocationDisplay(position: pos, areaName: prev?.areaName),
-      );
+    final position = ref.read(riderLocationNotifierProvider).value;
+    if (position == null) {
+      _areaName = null;
+      _lastLookupAt = null;
+      state = const AsyncData(null);
       return;
     }
-    // Trigger a fresh geocode.
-    state = const AsyncLoading<LocationDisplay?>();
-    unawaited(_geocode(pos));
+    state = AsyncData(LocationDisplay(position: position, areaName: _areaName));
+    final now = DateTime.now();
+    final last = _lastLookupAt;
+    if (last != null && now.difference(last) < _lookupInterval) return;
+    _lastLookupAt = now;
+    unawaited(_lookup(position, now));
   }
 
-  Future<LocationDisplay?> _buildDisplay(GeoPoint pos) async {
-    final String? name = await _reverseGeocode(pos);
-    _lastGeocoded = pos;
-    _lastLookupAt = DateTime.now();
-    return LocationDisplay(position: pos, areaName: name);
-  }  Future<void> _geocode(GeoPoint pos) async {
-    final String? name = await _reverseGeocode(pos);
-    _lastGeocoded = pos;
-    _lastLookupAt = DateTime.now();
-    state = AsyncData<LocationDisplay?>(
-      LocationDisplay(position: pos, areaName: name),
-    );
-  }
-
-  Future<String?> _reverseGeocode(GeoPoint pos) async {
+  Future<void> _lookup(GeoPoint position, DateTime startedAt) async {
+    String? area;
     try {
-      final Uri url = Uri.parse(
-        'https://nominatim.openstreetmap.org/reverse'
-        '?format=json'
-        '&lat=${pos.latitude}'
-        '&lon=${pos.longitude}'
-        '&zoom=14'
-        '&addressdetails=1',
-      );
-      final http.Response resp = await (_client ?? http.Client())
-          .get(url, headers: <String, String>{'User-Agent': _userAgent})
-          .timeout(const Duration(seconds: 6));
-      if (resp.statusCode != 200) return null;
-      final dynamic json = jsonDecode(resp.body);
-      if (json is! Map<String, dynamic>) return null;
-      final Map<String, dynamic>? address =
-          json['address'] as Map<String, dynamic>?;
-      if (address == null) return null;
-
-      // Build a short, readable area string.
-      final String suburb = (address['suburb'] as String?) ??
-          (address['neighbourhood'] as String?) ??
-          (address['quarter'] as String?) ??
-          '';
-      final String city = (address['city'] as String?) ??
-          (address['town'] as String?) ??
-          (address['village'] as String?) ??
-          '';
-      final String state = (address['state'] as String?) ?? '';
-
-      final List<String> parts = <String>[
-        if (suburb.isNotEmpty) suburb,
-        if (city.isNotEmpty) city,
-        if (state.isNotEmpty) state,
-      ];
-      return parts.isEmpty ? (json['display_name'] as String?) : parts.join(', ');
+      area = await ref.read(olaMapsServiceProvider).reverseGeocode(position);
     } catch (_) {
-      return null;
+      // Coordinates remain available if the street address cannot be resolved.
     }
+    if (!ref.mounted || _lastLookupAt != startedAt) return;
+    final latest = ref.read(riderLocationNotifierProvider).value;
+    if (latest == null) return;
+    _areaName = area;
+    state = AsyncData(LocationDisplay(position: latest, areaName: area));
   }
 }
 
 /// Provider exposing the rider's current [LocationDisplay].
 final AsyncNotifierProvider<LocationDisplayNotifier, LocationDisplay?>
-    locationDisplayProvider =
+locationDisplayProvider =
     AsyncNotifierProvider<LocationDisplayNotifier, LocationDisplay?>(
-  LocationDisplayNotifier.new,
-);
+      LocationDisplayNotifier.new,
+    );

@@ -17,19 +17,12 @@ import '../../../shared/widgets/app_button.dart';
 import '../application/active_delivery_controller.dart';
 import '../application/pickup_session_controller.dart';
 import '../data/delivery_repository.dart';
+import '../domain/assignment_status.dart';
 import '../domain/delivery_order.dart';
 import '../domain/pickup_batch.dart';
 import 'pickup_checklist_sheet.dart';
 
-/// Full-screen QR scanner for invoice pickup codes (item 6's "rider scans
-/// the first invoice QR code... verifies... shows the checklist...
-/// confirms picked... scans the second, third, and fourth").
-///
-/// Each successful scan calls `verify-scan`, briefly confirms which order
-/// matched, then opens [showPickupChecklistSheet] for that order. The
-/// scanner pauses while the checklist sheet is open and resumes afterward
-/// so the rider can keep scanning the rest of their batch in one
-/// continuous flow.
+/// Scans a signed invoice QR and opens the verified order's pickup checklist.
 class QrScanScreen extends ConsumerStatefulWidget {
   /// Const constructor.
   const QrScanScreen({super.key});
@@ -39,9 +32,11 @@ class QrScanScreen extends ConsumerStatefulWidget {
 }
 
 class _QrScanScreenState extends ConsumerState<QrScanScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final MobileScannerController _scanner = MobileScannerController(
-    detectionSpeed: DetectionSpeed.noDuplicates,
+    autoStart: false,
+    formats: const [BarcodeFormat.qrCode],
+    detectionSpeed: DetectionSpeed.normal,
   );
 
   late final AnimationController _scanLineController = AnimationController(
@@ -59,15 +54,11 @@ class _QrScanScreenState extends ConsumerState<QrScanScreen>
   /// confusion about which order was matched, especially mid-batch).
   String? _matchedOrderNumber;
 
-  /// Raw QR strings already sent to `verify-scan` this session. The QR
-  /// carries no order id (see [_decodeQrPayload]), so unlike before, we
-  /// can't short-circuit a duplicate scan by looking up an order's local
-  /// status before calling the server — we don't know which order a scan
-  /// is until the server tells us. This dedupes on the literal scanned
-  /// string instead, which still catches the common case (rider points
-  /// the scanner at the same slip twice in a row) without a network call;
-  /// anything it misses is still caught server-side (ALREADY_VERIFIED).
-  final Set<String> _sentThisSession = <String>{};
+  // The same visible code can be tried again after the rider taps Scan again.
+  String? _blockedCode;
+  bool _foreground = true;
+  bool _showingChecklist = false;
+  bool _syncingCamera = false;
 
   /// Zoom scale (0.0–1.0) at the start of the current pinch gesture — the
   /// scale delta reported by [GestureDetector.onScaleUpdate] is relative
@@ -84,32 +75,77 @@ class _QrScanScreenState extends ConsumerState<QrScanScreen>
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _ensurePermission());
+    WidgetsBinding.instance.addObserver(this);
+    _foreground =
+        WidgetsBinding.instance.lifecycleState == null ||
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_ensurePermission());
+    });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _scanLineController.dispose();
     unawaited(_scanner.dispose());
     super.dispose();
   }
 
-  Future<void> _ensurePermission() async {
-    final CameraPermissionState state =
-        await ref.read(cameraPermissionServiceProvider).ensure();
-    if (!mounted) return;
-    setState(() => _permission = state);
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground && _permission != CameraPermissionState.granted) return;
+    unawaited(_syncCamera());
   }
 
-  /// Centered square scan target, sized relative to the available viewport
-  /// (clamped so it stays comfortable on both small phones and tablets).
-  /// Shared by [MobileScanner]'s `scanWindow` (which actually restricts
-  /// detection to this region — not just a visual frame) and the overlay
-  /// painter, so what the rider sees lines up exactly with where scanning
-  /// happens.
+  Future<void> _ensurePermission() async {
+    final state = await ref.read(cameraPermissionServiceProvider).ensure();
+    if (!mounted) return;
+    setState(() => _permission = state);
+    if (state == CameraPermissionState.granted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_syncCamera());
+      });
+    }
+  }
+
+  bool get _shouldRunCamera =>
+      _permission == CameraPermissionState.granted &&
+      _foreground &&
+      !_showingChecklist &&
+      !_closing;
+
+  Future<void> _syncCamera() async {
+    if (_syncingCamera) return;
+    _syncingCamera = true;
+    try {
+      // A lifecycle change can arrive while the native camera is starting.
+      while (mounted && _shouldRunCamera != _scanner.value.isRunning) {
+        if (_shouldRunCamera) {
+          await _scanner.start();
+          if (!_scanner.value.isRunning) break;
+        } else {
+          await _scanner.stop();
+        }
+      }
+    } on MobileScannerException catch (error) {
+      if (mounted) {
+        AppLogger.warn(LogTopic.delivery, 'Pickup camera failed', error: error);
+        setState(() => _errorMessage = 'Could not open the camera. Try again.');
+      }
+    } finally {
+      _syncingCamera = false;
+    }
+  }
+
+  /// This rectangle is a visual guide. On Android the plugin's native
+  /// duplicate check can consume a code before its scan-window filter.
   Rect _scanWindowFor(Size size) {
-    final double dimension =
-        (math.min(size.width, size.height) * 0.68).clamp(220.0, 320.0);
+    final double dimension = math.min(
+      320,
+      math.min(size.width, size.height) * 0.68,
+    );
     return Rect.fromCenter(
       center: Offset(size.width / 2, size.height / 2 - 24),
       width: dimension,
@@ -117,117 +153,154 @@ class _QrScanScreenState extends ConsumerState<QrScanScreen>
     );
   }
 
+  static final _invoiceCode = RegExp(
+    r'^([1-9][0-9]*)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$',
+  );
+
   Future<void> _onDetect(BarcodeCapture capture) async {
-    if (_processing) return;
-    final String? raw = capture.barcodes
-        .map((Barcode b) => b.rawValue)
-        .firstWhere((String? v) => v != null && v.isNotEmpty, orElse: () => null);
-    if (raw == null) return;
+    if (_processing || !_shouldRunCamera) return;
+
+    final codes = <String, RegExpMatch>{};
+    var sawQrCode = false;
+    for (final barcode in capture.barcodes) {
+      final raw = barcode.rawValue?.trim();
+      if (raw == null || raw.isEmpty) continue;
+      sawQrCode = true;
+      final match = _invoiceCode.firstMatch(raw);
+      if (match != null) codes[raw] = match;
+    }
+    if (codes.length != 1) {
+      if (!sawQrCode) return;
+      final message = codes.isEmpty
+          ? 'Use the pickup QR code printed on the Bakaloo invoice.'
+          : 'Point the camera at one invoice QR code at a time.';
+      if (_errorMessage != message) setState(() => _errorMessage = message);
+      return;
+    }
+
+    final code = codes.entries.single;
+    if (code.key == _blockedCode) return;
+    final version = int.tryParse(code.value[1]!);
+    if (version == null) return;
 
     setState(() {
       _processing = true;
       _errorMessage = null;
     });
-
     try {
-      await _handleScannedPayload(raw);
-    } finally {
-      if (mounted) setState(() => _processing = false);
-    }
-  }
-
-  /// Decodes the compact `version.token.sig` wire format printed on
-  /// invoice QR codes (see backend `invoiceGenerator.js#buildQrPayload`).
-  /// A dot-delimited string rather than JSON keeps the printed QR small —
-  /// neither field can contain '.', so a plain split is safe. There is no
-  /// order id in the QR at all: the server resolves which order this is
-  /// from the token itself, and returns it in the response.
-  Map<String, dynamic>? _decodeQrPayload(String raw) {
-    final List<String> parts = raw.split('.');
-    if (parts.length != 3) return null;
-    final int? version = int.tryParse(parts[0]);
-    if (version == null) return null;
-    final String token = parts[1];
-    final String sig = parts[2];
-    if (token.isEmpty || sig.isEmpty) return null;
-    return <String, dynamic>{'token': token, 'v': version, 'sig': sig};
-  }
-
-  Future<void> _handleScannedPayload(String raw) async {
-    final Map<String, dynamic>? payload = _decodeQrPayload(raw);
-    if (payload == null) {
-      AppLogger.warn(LogTopic.delivery, 'QR payload did not match the expected format');
-      unawaited(HapticFeedback.heavyImpact());
-      setState(() => _errorMessage =
-          'Invalid QR code — make sure the whole code is inside the frame and try again.');
-      return;
-    }
-
-    // Client-side short-circuit for the same slip scanned twice in a row
-    // (item 6: no duplicate scans) — see field doc on _sentThisSession for
-    // why this can't be keyed by order id anymore. The backend enforces
-    // the real guarantee either way (ALREADY_VERIFIED/ALREADY_PICKED_UP).
-    if (_sentThisSession.contains(raw)) {
-      setState(() => _errorMessage = 'Already scanned — open it from your pickup list.');
-      return;
-    }
-
-    await _scanner.stop();
-
-    final PickupSessionController session = ref.read(pickupSessionControllerProvider);
-
-    try {
-      _sentThisSession.add(raw);
-      final DeliveryRepository repository = ref.read(deliveryRepositoryProvider);
-      final PickupVerification verification = await repository.verifyScan(payload);
+      final repository = ref.read(deliveryRepositoryProvider);
+      final active = ref.read(activeDeliveryControllerProvider);
+      final verification = await _verify(repository, active, {
+        'v': version,
+        'token': code.value[2]!,
+        'sig': code.value[3]!,
+      });
+      if (!mounted) return;
+      final session = ref.read(pickupSessionControllerProvider);
       session.markVerified(verification.orderId, verification);
       unawaited(HapticFeedback.mediumImpact());
 
+      setState(() {
+        _matchedOrderNumber = verification.orderNumber;
+        _showingChecklist = true;
+      });
+      await _syncCamera();
       if (!mounted) return;
-      // Flash which order matched at the top of the screen before the
-      // checklist sheet takes over, so there's no ambiguity mid-batch.
-      setState(() => _matchedOrderNumber = verification.orderNumber);
-      await Future<void>.delayed(const Duration(milliseconds: 650));
-      if (!mounted) return;
-      setState(() => _matchedOrderNumber = null);
+      await showPickupChecklistSheet(
+        context,
+        verification.orderId,
+        verification,
+      );
 
-      final bool? confirmed =
-          await showPickupChecklistSheet(context, verification.orderId, verification);
-
       if (!mounted) return;
-      if (confirmed == true) {
-        // Rejoin the batch overview instead of resuming the camera — the
-        // rider sees their updated progress and decides whether to scan
-        // the next order or start deliveries.
-        context.pop();
-        return;
+      _closing = true;
+      context.pop();
+    } on ApiException catch (error) {
+      AppLogger.warn(
+        LogTopic.delivery,
+        'verify-scan rejected: ${error.backendCode}',
+      );
+      _showVerificationError(
+        code.key,
+        error.backendCode == 'ALREADY_VERIFIED'
+            ? 'This invoice was already scanned. Open its checklist from Pickup.'
+            : error.message,
+      );
+    } catch (_) {
+      _showVerificationError(
+        code.key,
+        'Could not verify this code. Check your connection and try again.',
+      );
+    } finally {
+      if (mounted && !_closing) {
+        setState(() {
+          _processing = false;
+          _showingChecklist = false;
+          _matchedOrderNumber = null;
+        });
+        unawaited(_syncCamera());
       }
-      await _scanner.start();
-    } on ApiException catch (e) {
-      AppLogger.warn(LogTopic.delivery, 'verify-scan rejected: ${e.backendCode}', error: e);
-      unawaited(HapticFeedback.heavyImpact());
-      if (!mounted) return;
-      setState(() => _errorMessage = e.message);
-      await _scanner.start();
-    } catch (e, stack) {
-      AppLogger.warn(LogTopic.delivery, 'verify-scan failed', error: e, stackTrace: stack);
-      unawaited(HapticFeedback.heavyImpact());
-      if (!mounted) return;
-      setState(() => _errorMessage = 'Could not verify this code. Check your connection and try again.');
-      await _scanner.start();
     }
+  }
+
+  Future<PickupVerification> _verify(
+    DeliveryRepository repository,
+    ActiveDeliveryController active,
+    Map<String, dynamic> payload,
+  ) async {
+    try {
+      return await repository.verifyScan(payload);
+    } on ApiException catch (error) {
+      if (error.backendCode != 'ALREADY_VERIFIED') rethrow;
+      // The response does not name the order. Recovery is unambiguous for
+      // a single pickup. For a batch, the rider picks its verified row.
+      final pending = active.batch.where(
+        (order) => order.assignmentStatus == AssignmentStatus.accepted,
+      );
+      if (pending.length != 1) rethrow;
+      try {
+        return await repository.getPendingChecklist(pending.single.orderId);
+      } on ApiException catch (recoveryError) {
+        if (recoveryError.backendCode != 'NO_PENDING_CHECKLIST') rethrow;
+        throw error;
+      }
+    }
+  }
+
+  void _showVerificationError(String code, String message) {
+    if (!mounted) return;
+    unawaited(HapticFeedback.heavyImpact());
+    setState(() {
+      _blockedCode = code;
+      _errorMessage = message;
+    });
+  }
+
+  void _scanAgain() {
+    setState(() {
+      _blockedCode = null;
+      _errorMessage = null;
+    });
+    unawaited(_syncCamera());
   }
 
   @override
   Widget build(BuildContext context) {
-    final PickupSessionController session = ref.watch(pickupSessionControllerProvider);
-    final ActiveDeliveryController active = ref.watch(activeDeliveryControllerProvider);
+    final PickupSessionController session = ref.watch(
+      pickupSessionControllerProvider,
+    );
+    final ActiveDeliveryController active = ref.watch(
+      activeDeliveryControllerProvider,
+    );
     final int total = active.batch.length;
     // Shown before any scan happens (item 6): the QR itself carries no
     // order id, so this is the only place the rider sees which order(s)
     // they're collecting for ahead of time, not just after a match.
     final String pendingOrderNumbers = active.batch
-        .where((DeliveryOrder o) => session.statusFor(o.orderId) != PickupScanStatus.pickedUp)
+        .where(
+          (DeliveryOrder o) =>
+              session.statusFor(o.orderId) != PickupScanStatus.pickedUp,
+        )
         .map((DeliveryOrder o) => '#${o.orderNumber}')
         .join(', ');
 
@@ -245,83 +318,104 @@ class _QrScanScreenState extends ConsumerState<QrScanScreen>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          const SnackBar(
-            content: Text('This order is no longer available'),
-          ),
+          const SnackBar(content: Text('This order is no longer available')),
         );
         context.pop();
       });
     }
 
-    return Scaffold(
-      backgroundColor: AppColors.black,
-      body: SafeArea(
-        child: LayoutBuilder(
-          builder: (BuildContext context, BoxConstraints constraints) {
-            final Size viewport = Size(constraints.maxWidth, constraints.maxHeight);
-            final Rect scanWindow = _scanWindowFor(viewport);
+    return PopScope(
+      canPop: !_processing,
+      child: Scaffold(
+        backgroundColor: AppColors.black,
+        body: SafeArea(
+          child: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final Size viewport = Size(
+                constraints.maxWidth,
+                constraints.maxHeight,
+              );
+              final Rect scanWindow = _scanWindowFor(viewport);
 
-            return Stack(
-              children: <Widget>[
-                if (_permission == CameraPermissionState.granted)
-                  GestureDetector(
-                    onScaleStart: (_) =>
-                        _gestureStartZoom = _scanner.value.zoomScale,
-                    onScaleUpdate: (ScaleUpdateDetails details) {
-                      final double next =
-                          (_gestureStartZoom + (details.scale - 1) * 0.6)
-                              .clamp(0.0, 1.0);
-                      unawaited(_scanner.setZoomScale(next));
-                    },
-                    child: MobileScanner(
-                      controller: _scanner,
-                      onDetect: _onDetect,
-                      scanWindow: scanWindow,
-                      overlayBuilder: (BuildContext context, BoxConstraints _) {
-                        return AnimatedBuilder(
-                          animation: _scanLineController,
-                          builder: (BuildContext context, Widget? child) {
-                            return CustomPaint(
-                              size: viewport,
-                              painter: _ScannerOverlayPainter(
-                                scanWindow: scanWindow,
-                                scanLineProgress: _scanLineController.value,
-                                matched: _matchedOrderNumber != null,
-                              ),
-                            );
-                          },
-                        );
+              return Stack(
+                children: <Widget>[
+                  if (_permission == CameraPermissionState.granted)
+                    GestureDetector(
+                      onScaleStart: (_) =>
+                          _gestureStartZoom = _scanner.value.zoomScale,
+                      onScaleUpdate: (ScaleUpdateDetails details) {
+                        final double next =
+                            (_gestureStartZoom + (details.scale - 1) * 0.6)
+                                .clamp(0.0, 1.0);
+                        unawaited(_scanner.setZoomScale(next));
                       },
-                    ),
-                  )
-                else
-                  const ColoredBox(color: AppColors.black),
-                if (_permission == CameraPermissionState.granted &&
-                    _matchedOrderNumber == null &&
-                    _errorMessage == null)
-                  _ScanInstruction(top: scanWindow.bottom + 20),
-                _TopBar(
-                  collected: session.pickedUpCount,
-                  total: total == 0 ? session.totalCount : total,
-                  onClose: () => context.pop(),
-                ),
-                if (pendingOrderNumbers.isNotEmpty && _matchedOrderNumber == null)
-                  _PendingOrdersLabel(orderNumbers: pendingOrderNumbers),
-                if (_matchedOrderNumber != null)
-                  _MatchedBanner(orderNumber: _matchedOrderNumber!),
-                if (_permission != null && _permission != CameraPermissionState.granted)
-                  _PermissionBlocker(
-                    state: _permission!,
-                    onOpenSettings: () => ref.read(cameraPermissionServiceProvider).openAppSettings(),
-                    onRetry: _ensurePermission,
+                      child: MobileScanner(
+                        controller: _scanner,
+                        onDetect: _onDetect,
+                        tapToFocus: true,
+                        errorBuilder: (context, _) => Center(
+                          child: TextButton(
+                            onPressed: _scanAgain,
+                            style: TextButton.styleFrom(foregroundColor: AppColors.white),
+                            child: const Text('Retry camera'),
+                          ),
+                        ),
+                        overlayBuilder:
+                            (BuildContext context, BoxConstraints _) {
+                              return AnimatedBuilder(
+                                animation: _scanLineController,
+                                builder: (BuildContext context, Widget? child) {
+                                  return IgnorePointer(
+                                    child: CustomPaint(
+                                      size: viewport,
+                                      painter: _ScannerOverlayPainter(
+                                        scanWindow: scanWindow,
+                                        scanLineProgress:
+                                            _scanLineController.value,
+                                        matched: _matchedOrderNumber != null,
+                                      ),
+                                    ),
+                                  );
+                                },
+                              );
+                            },
+                      ),
+                    )
+                  else
+                    const ColoredBox(color: AppColors.black),
+                  if (_permission == CameraPermissionState.granted &&
+                      _matchedOrderNumber == null &&
+                      _errorMessage == null)
+                    _ScanInstruction(top: scanWindow.bottom + 20),
+                  _TopBar(
+                    collected: session.pickedUpCount,
+                    total: total == 0 ? session.totalCount : total,
+                    onClose: _processing ? null : () => context.pop(),
                   ),
-                if (_errorMessage != null)
-                  _ErrorBanner(message: _errorMessage!, onDismiss: () => setState(() => _errorMessage = null)),
-                if (_processing)
-                  const Center(child: CircularProgressIndicator(color: AppColors.white)),
-              ],
-            );
-          },
+                  if (pendingOrderNumbers.isNotEmpty &&
+                      _matchedOrderNumber == null)
+                    _PendingOrdersLabel(orderNumbers: pendingOrderNumbers),
+                  if (_matchedOrderNumber != null)
+                    _MatchedBanner(orderNumber: _matchedOrderNumber!),
+                  if (_permission != null &&
+                      _permission != CameraPermissionState.granted)
+                    _PermissionBlocker(
+                      state: _permission!,
+                      onOpenSettings: () => ref
+                          .read(cameraPermissionServiceProvider)
+                          .openAppSettings(),
+                      onRetry: _ensurePermission,
+                    ),
+                  if (_errorMessage != null)
+                    _ErrorBanner(message: _errorMessage!, onRetry: _scanAgain),
+                  if (_processing && !_showingChecklist)
+                    const Center(
+                      child: CircularProgressIndicator(color: AppColors.white),
+                    ),
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -500,7 +594,7 @@ class _TopBar extends StatelessWidget {
 
   final int collected;
   final int total;
-  final VoidCallback onClose;
+  final VoidCallback? onClose;
 
   @override
   Widget build(BuildContext context) {
@@ -544,10 +638,10 @@ class _TopBar extends StatelessWidget {
 }
 
 class _ErrorBanner extends StatelessWidget {
-  const _ErrorBanner({required this.message, required this.onDismiss});
+  const _ErrorBanner({required this.message, required this.onRetry});
 
   final String message;
-  final VoidCallback onDismiss;
+  final VoidCallback onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -572,9 +666,10 @@ class _ErrorBanner extends StatelessWidget {
                   style: AppTypography.body.copyWith(color: AppColors.white),
                 ),
               ),
-              IconButton(
-                icon: const Icon(Icons.close, color: AppColors.white, size: 18),
-                onPressed: onDismiss,
+              TextButton(
+                onPressed: onRetry,
+                style: TextButton.styleFrom(foregroundColor: AppColors.white),
+                child: const Text('Scan again'),
               ),
             ],
           ),

@@ -14,8 +14,9 @@
 
 import 'package:glados/glados.dart';
 
+import '../helpers/fake_ola_routes.dart';
+
 import 'package:bakaloo_rider_app/core/maps/geo_point.dart';
-import 'package:bakaloo_rider_app/core/maps/marker_assets.dart';
 import 'package:bakaloo_rider_app/features/delivery/application/active_delivery_map_controller.dart';
 import 'package:bakaloo_rider_app/features/delivery/domain/assignment_status.dart';
 import 'package:bakaloo_rider_app/features/delivery/domain/delivery_address.dart';
@@ -29,16 +30,17 @@ final Generator<double> _validLatGen = any.doubleInRange(-90.0, 90.0);
 final Generator<double> _validLngGen = any.doubleInRange(-180.0, 180.0);
 
 /// Generator for valid coordinate pairs (lat, lng).
-final Generator<(double, double)> _validCoordGen =
-    any.combine2<double, double, (double, double)>(
-  _validLatGen,
-  _validLngGen,
-  (double lat, double lng) => (lat, lng),
-);
+final Generator<(double, double)> _validCoordGen = any
+    .combine2<double, double, (double, double)>(
+      _validLatGen,
+      _validLngGen,
+      (double lat, double lng) => (lat, lng),
+    );
 
 /// Generator for assignment statuses.
-final Generator<AssignmentStatus> _statusGen =
-    any.choose<AssignmentStatus>(AssignmentStatus.values);
+final Generator<AssignmentStatus> _statusGen = any.choose<AssignmentStatus>(
+  AssignmentStatus.values,
+);
 
 DeliveryOrder _orderWithValidCustomerCoords({
   required AssignmentStatus status,
@@ -72,10 +74,9 @@ DeliveryOrder _orderWithValidCustomerCoords({
 }
 
 ActiveDeliveryMapController _newController() {
-  final MarkerAssets assets = MarkerAssets();
-  // ignore: invalid_use_of_visible_for_testing_member
-  assets.warmForTesting();
-  return ActiveDeliveryMapController(markerAssets: assets);
+  final controller = ActiveDeliveryMapController(routeLookup: fakeOlaRoute);
+  addTearDown(controller.dispose);
+  return controller;
 }
 
 void main() {
@@ -84,143 +85,128 @@ void main() {
       _validCoordGen,
       _validCoordGen,
       _statusGen,
-    ).test(
-      'Test 2.1: Customer marker displayed at correct position for '
-      'valid coordinates',
-      (
-        (double, double) customerCoords,
-        (double, double) riderCoords,
-        AssignmentStatus status,
-      ) {
-        MarkerAssets.resetForTesting();
-        final ActiveDeliveryMapController controller = _newController();
+    ).test('Test 2.1: Customer marker displayed at correct position for '
+        'valid coordinates', (
+      (double, double) customerCoords,
+      (double, double) riderCoords,
+      AssignmentStatus status,
+    ) {
+      final ActiveDeliveryMapController controller = _newController();
 
-        final (double customerLat, double customerLng) = customerCoords;
-        final (double riderLat, double riderLng) = riderCoords;
+      final (double customerLat, double customerLng) = customerCoords;
+      final (double riderLat, double riderLng) = riderCoords;
 
-        controller.updateRiderPosition(GeoPoint(riderLat, riderLng));
+      controller.updateRiderPosition(GeoPoint(riderLat, riderLng));
 
-        final DeliveryOrder order = _orderWithValidCustomerCoords(
-          status: status,
-          customerLat: customerLat,
-          customerLng: customerLng,
-          storeLat: 12.97,
-          storeLng: 77.59,
-        );
+      final DeliveryOrder order = _orderWithValidCustomerCoords(
+        status: status,
+        customerLat: customerLat,
+        customerLng: customerLng,
+        storeLat: 12.97,
+        storeLng: 77.59,
+      );
 
-        controller.applyOrder(order, null);
+      controller.applyOrder(order, null);
 
-        expect(controller.customerPosition, isNotNull);
-        expect(controller.customerPosition!.latitude, customerLat);
-        expect(controller.customerPosition!.longitude, customerLng);
+      expect(controller.customerPosition, isNotNull);
+      expect(controller.customerPosition!.latitude, customerLat);
+      expect(controller.customerPosition!.longitude, customerLng);
 
-        final MarkerEntry? customerMarker = controller.markers['customer'];
-        expect(customerMarker, isNotNull);
-        expect(customerMarker!.position.latitude, customerLat);
-        expect(customerMarker.position.longitude, customerLng);
+      final MarkerEntry? customerMarker = controller.markers['customer'];
+      expect(customerMarker, isNotNull);
+      expect(customerMarker!.position.latitude, customerLat);
+      expect(customerMarker.position.longitude, customerLng);
 
-        expect(controller.customerLocationApproximate, isFalse);
-      },
-    );
+      expect(controller.customerLocationApproximate, isFalse);
+    });
 
     Glados2<(double, double), (double, double)>(
       _validCoordGen,
       _validCoordGen,
-    ).test(
-      'Test 2.2: Polyline drawn from rider to customer in IN_TRANSIT '
-      'with valid coordinates',
-      (
-        (double, double) customerCoords,
-        (double, double) riderCoords,
-      ) {
-        MarkerAssets.resetForTesting();
-        final ActiveDeliveryMapController controller = _newController();
+    ).test('Test 2.2: Polyline drawn from rider to customer in IN_TRANSIT '
+        'with valid coordinates', (
+      (double, double) customerCoords,
+      (double, double) riderCoords,
+    ) async {
+      final ActiveDeliveryMapController controller = _newController();
 
-        final (double customerLat, double customerLng) = customerCoords;
-        final (double riderLat, double riderLng) = riderCoords;
+      final (double customerLat, double customerLng) = customerCoords;
+      final (double riderLat, double riderLng) = riderCoords;
 
-        controller.updateRiderPosition(GeoPoint(riderLat, riderLng));
+      controller.updateRiderPosition(GeoPoint(riderLat, riderLng));
 
-        final DeliveryOrder order = _orderWithValidCustomerCoords(
-          status: AssignmentStatus.inTransit,
-          customerLat: customerLat,
-          customerLng: customerLng,
-          storeLat: 12.97,
-          storeLng: 77.59,
-        );
+      final DeliveryOrder order = _orderWithValidCustomerCoords(
+        status: AssignmentStatus.inTransit,
+        customerLat: customerLat,
+        customerLng: customerLng,
+        storeLat: 12.97,
+        storeLng: 77.59,
+      );
 
-        controller.applyOrder(order, null);
+      controller.applyOrder(order, null);
 
-        expect(controller.phase, LocationPhase.toCustomer);
-        expect(controller.polylines, isNotEmpty);
-        final points = controller.polylines.last.points;
-        expect(points, hasLength(2));
-        expect(points.first.latitude, riderLat);
-        expect(points.first.longitude, riderLng);
-        expect(points.last.latitude, customerLat);
-        expect(points.last.longitude, customerLng);
-      },
-    );
+      expect(controller.phase, LocationPhase.toCustomer);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.routeLines, isNotEmpty);
+      final points = controller.routeLines.last;
+      expect(points, hasLength(2));
+      expect(points.first.latitude, riderLat);
+      expect(points.first.longitude, riderLng);
+      expect(points.last.latitude, customerLat);
+      expect(points.last.longitude, customerLng);
+    });
 
     Glados3<(double, double), (double, double), (double, double)>(
       _validCoordGen,
       _validCoordGen,
       _validCoordGen,
-    ).test(
-      'Test 2.3: Customer marker position remains unchanged during '
-      'rider updates',
-      (
-        (double, double) customerCoords,
-        (double, double) initialRiderCoords,
-        (double, double) newRiderCoords,
-      ) {
-        MarkerAssets.resetForTesting();
-        final ActiveDeliveryMapController controller = _newController();
+    ).test('Test 2.3: Customer marker position remains unchanged during '
+        'rider updates', (
+      (double, double) customerCoords,
+      (double, double) initialRiderCoords,
+      (double, double) newRiderCoords,
+    ) {
+      final ActiveDeliveryMapController controller = _newController();
 
-        final (double customerLat, double customerLng) = customerCoords;
-        final (double initialRiderLat, double initialRiderLng) =
-            initialRiderCoords;
-        final (double newRiderLat, double newRiderLng) = newRiderCoords;
+      final (double customerLat, double customerLng) = customerCoords;
+      final (double initialRiderLat, double initialRiderLng) =
+          initialRiderCoords;
+      final (double newRiderLat, double newRiderLng) = newRiderCoords;
 
-        controller.updateRiderPosition(
-          GeoPoint(initialRiderLat, initialRiderLng),
-        );
+      controller.updateRiderPosition(
+        GeoPoint(initialRiderLat, initialRiderLng),
+      );
 
-        final DeliveryOrder order = _orderWithValidCustomerCoords(
-          status: AssignmentStatus.inTransit,
-          customerLat: customerLat,
-          customerLng: customerLng,
-          storeLat: 12.97,
-          storeLng: 77.59,
-        );
+      final DeliveryOrder order = _orderWithValidCustomerCoords(
+        status: AssignmentStatus.inTransit,
+        customerLat: customerLat,
+        customerLng: customerLng,
+        storeLat: 12.97,
+        storeLng: 77.59,
+      );
 
-        controller.applyOrder(order, null);
+      controller.applyOrder(order, null);
 
-        expect(controller.customerPosition, isNotNull);
-        expect(controller.customerPosition!.latitude, customerLat);
+      expect(controller.customerPosition, isNotNull);
+      expect(controller.customerPosition!.latitude, customerLat);
 
-        controller.updateRiderPosition(GeoPoint(newRiderLat, newRiderLng));
+      controller.updateRiderPosition(GeoPoint(newRiderLat, newRiderLng));
 
-        expect(controller.customerPosition, isNotNull);
-        expect(controller.customerPosition!.latitude, customerLat);
-        expect(controller.customerPosition!.longitude, customerLng);
+      expect(controller.customerPosition, isNotNull);
+      expect(controller.customerPosition!.latitude, customerLat);
+      expect(controller.customerPosition!.longitude, customerLng);
 
-        final MarkerEntry? customerMarker = controller.markers['customer'];
-        expect(customerMarker, isNotNull);
-        expect(customerMarker!.position.latitude, customerLat);
-      },
-    );
+      final MarkerEntry? customerMarker = controller.markers['customer'];
+      expect(customerMarker, isNotNull);
+      expect(customerMarker!.position.latitude, customerLat);
+    });
 
     Glados2<(double, double), AssignmentStatus>(
       _validCoordGen,
       _statusGen,
     ).test(
       'Test 2.4: Customer coordinates available for navigation when valid',
-      (
-        (double, double) customerCoords,
-        AssignmentStatus status,
-      ) {
-        MarkerAssets.resetForTesting();
+      ((double, double) customerCoords, AssignmentStatus status) {
         final ActiveDeliveryMapController controller = _newController();
 
         final (double customerLat, double customerLng) = customerCoords;
@@ -248,7 +234,6 @@ void main() {
       'Preservation: Store location fallback logic unchanged when customer '
       'coordinates are valid',
       ((double, double) customerCoords) {
-        MarkerAssets.resetForTesting();
         final ActiveDeliveryMapController controller = _newController();
 
         final (double customerLat, double customerLng) = customerCoords;
@@ -273,45 +258,38 @@ void main() {
 
     Glados2<(double, double), AssignmentStatus>(
       _validCoordGen,
-      any.choose<AssignmentStatus>(
-        <AssignmentStatus>[
-          AssignmentStatus.delivered,
-          AssignmentStatus.cancelled,
-        ],
-      ),
-    ).test(
-      'Preservation: Polylines cleared for DELIVERED/CANCELLED statuses',
-      (
-        (double, double) customerCoords,
-        AssignmentStatus terminalStatus,
-      ) {
-        MarkerAssets.resetForTesting();
-        final ActiveDeliveryMapController controller = _newController();
+      any.choose<AssignmentStatus>(<AssignmentStatus>[
+        AssignmentStatus.delivered,
+        AssignmentStatus.cancelled,
+      ]),
+    ).test('Preservation: Polylines cleared for DELIVERED/CANCELLED statuses', (
+      (double, double) customerCoords,
+      AssignmentStatus terminalStatus,
+    ) {
+      final ActiveDeliveryMapController controller = _newController();
 
-        final (double customerLat, double customerLng) = customerCoords;
+      final (double customerLat, double customerLng) = customerCoords;
 
-        controller.updateRiderPosition(const GeoPoint(12.95, 77.60));
+      controller.updateRiderPosition(const GeoPoint(12.95, 77.60));
 
-        final DeliveryOrder order = _orderWithValidCustomerCoords(
-          status: terminalStatus,
-          customerLat: customerLat,
-          customerLng: customerLng,
-          storeLat: 12.97,
-          storeLng: 77.59,
-        );
+      final DeliveryOrder order = _orderWithValidCustomerCoords(
+        status: terminalStatus,
+        customerLat: customerLat,
+        customerLng: customerLng,
+        storeLat: 12.97,
+        storeLng: 77.59,
+      );
 
-        controller.applyOrder(order, null);
+      controller.applyOrder(order, null);
 
-        expect(controller.phase, LocationPhase.none);
-        expect(controller.polylines, isEmpty);
-        expect(controller.customerPosition, isNotNull);
-      },
-    );
+      expect(controller.phase, LocationPhase.none);
+      expect(controller.routeLines, isEmpty);
+      expect(controller.customerPosition, isNotNull);
+    });
 
     Glados<(double, double)>(_validCoordGen).test(
       'Preservation: Rider position updates throttled under 5 meters',
       ((double, double) customerCoords) {
-        MarkerAssets.resetForTesting();
         final ActiveDeliveryMapController controller = _newController();
 
         final (double customerLat, double customerLng) = customerCoords;

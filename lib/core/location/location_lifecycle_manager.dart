@@ -7,9 +7,9 @@ import '../maps/geo_point.dart';
 import '../realtime/socket_client.dart';
 import '../../features/delivery/data/delivery_api.dart';
 import 'location_permission_service.dart';
-import 'location_permission_status.dart';
 import 'location_profile.dart';
 import 'location_service.dart';
+import 'rider_location_provider.dart';
 
 /// Manages the full rider location lifecycle:
 ///
@@ -29,24 +29,31 @@ class LocationLifecycleManager {
     required LocationPermissionService permissionService,
     required SocketClient socket,
     required DeliveryApi deliveryApi,
-  })  : _notifier = riderLocationNotifier,
-        _locationService = locationService,
-        _permissionService = permissionService,
-        _socket = socket,
-        _deliveryApi = deliveryApi;
+    ValueNotifier<RiderGpsFix?>? navigationFix,
+  }) : _notifier = riderLocationNotifier,
+       _locationService = locationService,
+       _permissionService = permissionService,
+       _socket = socket,
+       _deliveryApi = deliveryApi,
+       _navigationFix = navigationFix;
 
   final ValueNotifier<GeoPoint?> _notifier;
   final LocationService _locationService;
   final LocationPermissionService _permissionService;
   final SocketClient _socket;
   final DeliveryApi _deliveryApi;
+  final ValueNotifier<RiderGpsFix?>? _navigationFix;
 
   StreamSubscription<Position>? _subscription;
   LocationProfile _currentProfile = LocationProfile.offline;
   bool _isOnline = false;
+  int _profileRequest = 0;
+  DateTime? _latestFixAt;
+  double? _latestAccuracy;
 
   // Throttle: don't upload more than once every 5 seconds.
   DateTime? _lastUploadAt;
+  static const _maxDeliveryAccuracyMeters = 80.0;
   static const Duration _minUploadInterval = Duration(seconds: 5);
 
   // ---------------------------------------------------------------------------
@@ -59,8 +66,7 @@ class LocationLifecycleManager {
   /// Called when the rider taps "Go online". Requests permission if
   /// needed, then starts the GPS stream.
   Future<void> onWentOnline() async {
-    _isOnline = true;
-    await _ensurePermissionAndStart(LocationProfile.waitingOnline);
+    await ensureRunningIfOnline(isOnline: true);
   }
 
   /// Called when the rider taps "Go offline". Stops the GPS stream.
@@ -69,22 +75,25 @@ class LocationLifecycleManager {
     await _stop();
   }
 
-  /// Called when the rider accepts an order (heading to store).
-  Future<void> onAcceptedOrder() async {
-    if (!_isOnline) return;
-    await _switchProfile(LocationProfile.acceptedToStore);
-  }
-
-  /// Called when the rider picks up the order (heading to customer).
-  Future<void> onPickedUp() async {
-    if (!_isOnline) return;
-    await _switchProfile(LocationProfile.inTransitToCustomer);
+  /// Uses high-accuracy GPS for the current delivery, including resumed orders.
+  Future<void> ensureActiveDelivery(LocationProfile profile) async {
+    _isOnline = true;
+    if (_currentProfile == profile && isStreaming) return;
+    if (isStreaming) {
+      await _switchProfile(profile);
+    } else {
+      await _ensurePermissionAndStart(profile);
+    }
   }
 
   /// Called when a delivery completes or is cancelled.
   Future<void> onDeliveryEnded() async {
     if (!_isOnline) return;
-    await _switchProfile(LocationProfile.waitingOnline);
+    if (isStreaming) {
+      await _switchProfile(LocationProfile.waitingOnline);
+    } else {
+      await _ensurePermissionAndStart(LocationProfile.waitingOnline);
+    }
   }
 
   /// Called from the map screen / home screen on mount to ensure the
@@ -99,9 +108,11 @@ class LocationLifecycleManager {
     if (!isOnline) return false;
     _isOnline = true;
     if (isStreaming) return true;
-    return _ensurePermissionAndStart(_currentProfile == LocationProfile.offline
-        ? LocationProfile.waitingOnline
-        : _currentProfile);
+    return _ensurePermissionAndStart(
+      _currentProfile == LocationProfile.offline
+          ? LocationProfile.waitingOnline
+          : _currentProfile,
+    );
   }
 
   Future<void> dispose() async {
@@ -113,57 +124,95 @@ class LocationLifecycleManager {
   // ---------------------------------------------------------------------------
 
   Future<bool> _ensurePermissionAndStart(LocationProfile profile) async {
-    // Check / request permission first.
-    final LocationPermissionResult result =
-        await _permissionService.ensureWhileInUse();
-    if (!result.canUseLocation) {
-      // Permission denied or service off — can't stream.
-      return false;
-    }
+    final request = ++_profileRequest;
+    _currentProfile = profile;
+    final result = await _permissionService.ensureWhileInUse();
+    if (!result.canUseLocation || request != _profileRequest) return false;
 
-    // Seed one immediate fix so the marker appears right away.
-    final Position? seed = await _locationService.getCurrentPosition();
-    if (seed != null) {
-      _publish(seed);
-    }
-
-    await _startStream(profile);
+    // Start streaming immediately so a one-shot fix cannot delay tracking.
+    await _startStream(profile, request);
+    if (request != _profileRequest) return false;
+    unawaited(_seedPosition(request));
     return true;
   }
 
-  Future<void> _startStream(LocationProfile profile) async {
+  Future<void> _seedPosition(int request) async {
+    final seed = await _locationService.getCurrentPosition();
+    if (seed != null && request == _profileRequest) _publish(seed);
+  }
+
+  Future<void> _startStream(LocationProfile profile, int request) async {
     await _subscription?.cancel();
-    _subscription = null;
+    if (request != _profileRequest) return;
     _currentProfile = profile;
-
-    if (profile == LocationProfile.offline) return;
-
-    _subscription = _locationService.getPositionStream(profile).listen(
-      _publish,
-      onError: (Object e) {
-        // Non-fatal — keep the last known position.
-        debugPrint('[LocationLifecycleManager] stream error: $e');
-      },
-    );
+    _subscription = _locationService
+        .getPositionStream(profile)
+        .listen(
+          (position) {
+            if (request == _profileRequest) _publish(position);
+          },
+          onError: (Object error) {
+            debugPrint('[LocationLifecycleManager] stream error: $error');
+          },
+        );
   }
 
   Future<void> _switchProfile(LocationProfile profile) async {
     if (_currentProfile == profile) return;
-    await _startStream(profile);
+    final request = ++_profileRequest;
+    if (profile.config.accuracy == LocationAccuracyTier.high &&
+        (_latestAccuracy ?? double.infinity) > _maxDeliveryAccuracyMeters) {
+      _navigationFix?.value = null;
+      _notifier.value = null;
+    }
+    await _startStream(profile, request);
+    if (request == _profileRequest) unawaited(_seedPosition(request));
   }
 
   Future<void> _stop() async {
+    _profileRequest++;
     _currentProfile = LocationProfile.offline;
-    await _subscription?.cancel();
+    _latestFixAt = null;
+    _latestAccuracy = null;
+    _lastUploadAt = null;
+    _navigationFix?.value = null;
+    _notifier.value = null;
+    final subscription = _subscription;
     _subscription = null;
+    await subscription?.cancel();
   }
 
   void _publish(Position p) {
-    // Update the map marker notifier.
-    _notifier.value = GeoPoint(p.latitude, p.longitude);
+    final point = GeoPoint(p.latitude, p.longitude);
+    final now = DateTime.now();
+    final active = _currentProfile.config.accuracy == LocationAccuracyTier.high;
+    final latest = _latestFixAt;
+    if (!point.isValid ||
+        !p.accuracy.isFinite ||
+        p.accuracy < 0 ||
+        (active && p.accuracy > _maxDeliveryAccuracyMeters) ||
+        now.difference(p.timestamp) > const Duration(seconds: 45) ||
+        (latest != null && !p.timestamp.isAfter(latest))) {
+      return;
+    }
+    _latestFixAt = p.timestamp;
+    _latestAccuracy = p.accuracy;
+    final reliableCourse =
+        p.speed >= 2 &&
+        p.heading.isFinite &&
+        p.heading >= 0 &&
+        p.heading < 360 &&
+        p.headingAccuracy > 0 &&
+        p.headingAccuracy <= 45;
+    _navigationFix?.value = RiderGpsFix(
+      position: point,
+      accuracyMeters: p.accuracy,
+      timestamp: p.timestamp,
+      travelBearing: reliableCourse ? p.heading : null,
+    );
+    _notifier.value = point;
 
     // Upload to backend (throttled).
-    final DateTime now = DateTime.now();
     final DateTime? last = _lastUploadAt;
     if (last != null && now.difference(last) < _minUploadInterval) return;
     _lastUploadAt = now;

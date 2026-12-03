@@ -156,7 +156,7 @@ final class RiderNotApprovedError implements Exception {
 /// storage.
 ///
 /// All paths are relative to [ApiClient.baseUrl] (which the bootstrap
-/// pins to `https://grolin.shotlin.in/api/v1`).
+/// pins to `https://api.bakaloo.in/api/v1`).
 class DeliveryApi {
   /// Wraps the supplied [client].
   DeliveryApi(this._client);

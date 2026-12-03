@@ -44,10 +44,10 @@ abstract final class AppConstants {
   static const int locationDistanceFilterWaitingMeters = 75;
 
   /// Distance filter (metres) for the heading-to-store profile.
-  static const int locationDistanceFilterAcceptedMeters = 30;
+  static const int locationDistanceFilterAcceptedMeters = 10;
 
   /// Distance filter (metres) for the in-transit profile.
-  static const int locationDistanceFilterInTransitMeters = 20;
+  static const int locationDistanceFilterInTransitMeters = 5;
 
   /// REST keepalive interval. We force a REST upload at least this often
   /// while online so the backend always has a recent fix.

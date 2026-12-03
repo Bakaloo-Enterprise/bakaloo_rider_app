@@ -19,16 +19,16 @@ void main() {
       expect(Env.current.enableDevAffordances, isTrue);
     });
 
-    test('points at the live SHOTLIN backend', () {
-      expect(Env.current.apiBaseUrl, 'https://grolin.shotlin.in/api/v1');
-      expect(Env.current.socketBaseUrl, 'https://grolin.shotlin.in');
+    test('points at the Bakaloo production backend', () {
+      expect(Env.current.apiBaseUrl, 'https://api.bakaloo.in/api/v1');
+      expect(Env.current.socketBaseUrl, 'https://api.bakaloo.in');
     });
   });
 
   group('Env.forFlavor', () {
     test('all three flavors expose the same live backend URLs', () {
-      const expectedApi = 'https://grolin.shotlin.in/api/v1';
-      const expectedSocket = 'https://grolin.shotlin.in';
+      const expectedApi = 'https://api.bakaloo.in/api/v1';
+      const expectedSocket = 'https://api.bakaloo.in';
 
       for (final flavor in AppFlavor.values) {
         final env = Env.forFlavor(flavor);

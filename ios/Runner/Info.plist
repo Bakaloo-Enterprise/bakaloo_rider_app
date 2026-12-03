@@ -28,6 +28,10 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Used to scan invoice QR codes for order pickup.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Bakaloo Rider uses your precise location to show your position, plan pickup and delivery routes, and update delivery tracking.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Bakaloo Rider uses your selected photos for verification documents and delivery proof.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

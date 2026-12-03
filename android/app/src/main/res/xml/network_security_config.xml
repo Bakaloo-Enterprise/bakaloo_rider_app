@@ -2,7 +2,7 @@
 <!--
     Network security configuration for the Bakaloo Rider App.
 
-    The app talks exclusively to the live HTTPS backend at https://grolin.shotlin.in
+    The app talks exclusively to the live HTTPS backend at https://api.bakaloo.in
     over TLS. Cleartext traffic is disallowed for every domain in every flavor.
 -->
 <network-security-config>

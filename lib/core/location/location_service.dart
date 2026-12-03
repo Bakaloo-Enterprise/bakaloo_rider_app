@@ -43,7 +43,11 @@ class LocationService {
 
     final LocationSettings settings = LocationSettings(
       accuracy: _mapAccuracy(cfg.accuracy),
-      distanceFilter: cfg.distanceFilterMeters,
+      // Active navigation needs fresh timestamps even when the rider stops.
+      // LocationLifecycleManager limits uploads separately.
+      distanceFilter: cfg.accuracy == LocationAccuracyTier.high
+          ? 0
+          : cfg.distanceFilterMeters,
       timeLimit: null,
     );
 
@@ -66,13 +70,13 @@ class LocationService {
 
   /// Returns the current device position, or `null` on timeout or error.
   ///
-  /// Uses [LocationAccuracy.high] and a 10-second timeout. Returns `null`
+  /// Uses [LocationAccuracy.best] and a 10-second timeout. Returns `null`
   /// instead of throwing so callers can handle the absence gracefully.
   Future<Position?> getCurrentPosition() async {
     try {
       return await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
+          accuracy: LocationAccuracy.best,
           timeLimit: Duration(seconds: 10),
         ),
       );
@@ -100,7 +104,7 @@ class LocationService {
       case LocationAccuracyTier.medium:
         return LocationAccuracy.medium;
       case LocationAccuracyTier.high:
-        return LocationAccuracy.high;
+        return LocationAccuracy.best;
     }
   }
 }

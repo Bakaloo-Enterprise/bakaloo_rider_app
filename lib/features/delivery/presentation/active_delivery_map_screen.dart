@@ -1,21 +1,16 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show setEquals;
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:latlong2/latlong.dart' as ll;
 import 'package:url_launcher/url_launcher.dart' as ul;
 
 import '../../../app/router.dart';
 import '../../../core/config/env.dart';
-import '../../../core/location/location_lifecycle_manager.dart';
+import '../../../core/location/location_profile.dart';
 import '../../../core/location/rider_location_provider.dart';
-import '../../../core/maps/cached_tile_provider.dart';
-import '../../../core/maps/geo_bounds.dart';
 import '../../../core/maps/geo_point.dart';
-import '../../../core/maps/marker_assets.dart';
 import '../../../core/providers.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_typography.dart';
@@ -31,33 +26,15 @@ import '../domain/delivery_address.dart';
 import '../domain/delivery_order.dart';
 import '../domain/delivery_outcome.dart';
 import '../domain/store_info.dart';
-import 'camera_director.dart';
+import 'ola_delivery_map.dart';
+import 'rider_guidance_banner.dart';
 import 'cancel_delivery_sheet.dart';
 import 'collect_payment_sheet.dart';
 import 'completion_summary_sheet.dart';
 import 'demo_complete_sheet.dart';
 import 'pickup_sheet.dart';
 
-/// Map-first screen the rider sees while completing an active
-/// delivery (R12).
-///
-/// Three layers (top-down):
-///
-/// 1. A long-lived [FlutterMap] with OSM raster tiles fed through
-///    the on-device [CachedTileProvider]. Marker / polyline updates
-///    flow through [ActiveDeliveryMapController] (a [ChangeNotifier])
-///    consumed via a [ValueListenableBuilder] reading the rider's
-///    [ValueNotifier<GeoPoint?>] from [riderLocationNotifierProvider]
-///    so the surrounding [Scaffold] never rebuilds when the rider
-///    moves (R25.1).
-/// 2. A status pill in the top SafeArea reflecting the
-///    [AssignmentStatus] phase ("Heading to store" / "Heading to
-///    customer" / "Delivered").
-/// 3. A [DraggableScrollableSheet] anchored at the bottom with
-///    snap positions `[0.20, 0.48, 0.82]` carrying the
-///    phase-specific actions (call, navigate, mark picked up /
-///    deliver). A floating recenter button sits above the sheet,
-///    visible only while the rider is mid-pan.
+/// Map and delivery controls for the rider's active assignment.
 class ActiveDeliveryMapScreen extends ConsumerStatefulWidget {
   const ActiveDeliveryMapScreen({super.key});
 
@@ -68,25 +45,16 @@ class ActiveDeliveryMapScreen extends ConsumerStatefulWidget {
 
 class _ActiveDeliveryMapScreenState
     extends ConsumerState<ActiveDeliveryMapScreen> {
-  late final MapController _mapController = MapController();
-  bool _mapReady = false;
-
-  /// Whether [MarkerAssets.ensureWarmedFor] has populated the cache
-  /// for the active DPR. Kept for API parity with the bitmap era.
-  bool _markersWarmed = false;
-
   ValueNotifier<GeoPoint?>? _riderNotifier;
-  void Function()? _riderListener;
+  ValueNotifier<RiderGpsFix?>? _gpsNotifier;
+  bool _orderPanelOpen = true;
 
   String? _appliedOrderId;
   AssignmentStatus? _appliedStatus;
 
-  /// orderIds of every in-transit batch order the map was last rendered
-  /// for. Lets [build] re-apply the map when a *different* batch order
-  /// is picked up or delivered mid-trip — not just when the focused
-  /// order itself changes — so the "other stops" pins/strip stay
-  /// current (item 8/9).
-  Set<String> _appliedInTransitIds = const <String>{};
+  Map<String, GeoPoint?> _appliedStops = const {};
+  DeliveryAddress? _appliedStore;
+  DeliveryAddress? _appliedCustomer;
 
   String? _summaryShownForOrderId;
   bool _summaryVisible = false;
@@ -95,81 +63,42 @@ class _ActiveDeliveryMapScreenState
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(_warmMarkers());
-      unawaited(_startLocationStream());
+      if (mounted) _bindRiderNotifier();
     });
   }
 
-  Future<void> _startLocationStream() async {
-    if (!mounted) return;
-    final LocationLifecycleManager manager =
-        ref.read<LocationLifecycleManager>(locationLifecycleManagerProvider);
-    // Ensure the stream is running — the manager handles permission,
-    // seeding, and backend uploads automatically.
-    if (!manager.isStreaming) {
-      await manager.onWentOnline();
-    }
-  }
-
-  Future<void> _warmMarkers() async {
-    if (!mounted) return;
-    final double dpr = MediaQuery.devicePixelRatioOf(context);
-    final MarkerAssets assets = ref.read<MarkerAssets>(markerAssetsProvider);
-    if (!assets.isWarmedFor(dpr)) {
-      await assets.ensureWarmedFor(dpr);
-    }
-    if (!mounted) return;
-    setState(() => _markersWarmed = true);
-    final DeliveryOrder? order = ref
-        .read<ActiveDeliveryController>(activeDeliveryControllerProvider)
-        .current;
-    if (order != null) {
-      _applyOrderToMap(order);
-    }
-    _bindRiderNotifier();
-  }
-
   void _bindRiderNotifier() {
-    final ValueNotifier<GeoPoint?> notifier =
-        ref.read<ValueNotifier<GeoPoint?>>(riderLocationNotifierProvider);
-    if (identical(_riderNotifier, notifier)) return;
-    _detachRiderNotifier();
-    _riderNotifier = notifier;
-    _riderListener = _onRiderPositionChanged;
-    notifier.addListener(_riderListener!);
-    final GeoPoint? seed = notifier.value;
-    if (seed != null) {
-      ref
-          .read<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider)
-          .updateRiderPosition(seed);
+    _riderNotifier = ref.read(riderLocationNotifierProvider);
+    _gpsNotifier = ref.read(riderGpsFixProvider);
+    _riderNotifier!.addListener(_onRiderPositionChanged);
+    _gpsNotifier!.addListener(_onGpsChanged);
+    if (_gpsNotifier!.value != null) {
+      _onGpsChanged();
+    } else {
+      _onRiderPositionChanged();
     }
   }
 
-  void _detachRiderNotifier() {
-    final ValueNotifier<GeoPoint?>? n = _riderNotifier;
-    final void Function()? l = _riderListener;
-    if (n != null && l != null) {
-      n.removeListener(l);
+  void _onGpsChanged() {
+    final fix = _gpsNotifier?.value;
+    if (mounted && fix != null) {
+      ref.read(activeDeliveryMapControllerProvider).updateGps(fix);
     }
-    _riderNotifier = null;
-    _riderListener = null;
   }
 
   void _onRiderPositionChanged() {
-    if (!mounted) return;
-    final GeoPoint? next = _riderNotifier?.value;
-    if (next == null) return;
-    final ActiveDeliveryMapController map = ref
-        .read<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider);
-    map.updateRiderPosition(next);
-    unawaited(_maybeAutoFit());
+    final next = _riderNotifier?.value;
+    if (!mounted || (next != null && next == _gpsNotifier?.value?.position))
+      return;
+    ref.read(activeDeliveryMapControllerProvider).updateRiderPosition(next);
   }
 
   void _applyOrderToMap(DeliveryOrder order) {
     final ActiveDeliveryMapController map = ref
         .read<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider);
-    final StoreInfo? store =
-        ref.read<AsyncValue<StoreInfo>>(storeInfoProvider).value;
+    final StoreInfo? store = ref
+        .read<AsyncValue<StoreInfo>>(storeInfoProvider)
+        .value;
     final List<DeliveryOrder> batch = ref
         .read<ActiveDeliveryController>(activeDeliveryControllerProvider)
         .batch;
@@ -178,60 +107,22 @@ class _ActiveDeliveryMapScreenState
 
   @override
   void dispose() {
-    _detachRiderNotifier();
+    _riderNotifier?.removeListener(_onRiderPositionChanged);
+    _gpsNotifier?.removeListener(_onGpsChanged);
+
     super.dispose();
   }
-
-  // ---------------------------------------------------------------------------
-  // Camera autopilot
-  // ---------------------------------------------------------------------------
-
-  void _onUserPan() {
-    final CameraDirector director =
-        ref.read<CameraDirector>(cameraDirectorProvider);
-    director.onUserPan();
-    ref
-        .read<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider)
-        .setShowRecenterButton(true);
-  }
-
-  Future<void> _onRecenterPressed() async {
-    final CameraDirector director =
-        ref.read<CameraDirector>(cameraDirectorProvider);
-    final ActiveDeliveryMapController map = ref
-        .read<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider);
-    final GeoBounds? bounds = map.phaseBounds;
-    if (bounds == null) return;
-    if (!_mapReady) return;
-    await director.recenter(controller: _mapController, bounds: bounds);
-    if (!mounted) return;
-    map.setShowRecenterButton(false);
-  }
-
-  Future<void> _maybeAutoFit() async {
-    if (!_mapReady) return;
-    final ActiveDeliveryMapController map = ref
-        .read<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider);
-    final GeoBounds? bounds = map.phaseBounds;
-    if (bounds == null) return;
-    final CameraDirector director =
-        ref.read<CameraDirector>(cameraDirectorProvider);
-    await director.maybeFitBounds(
-      controller: _mapController,
-      bounds: bounds,
-      now: DateTime.now(),
-    );
-  }
-
-  // ---------------------------------------------------------------------------
-  // Build
-  // ---------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
     final ActiveDeliveryController activeDelivery = ref
         .watch<ActiveDeliveryController>(activeDeliveryControllerProvider);
     final DeliveryOrder? order = activeDelivery.current;
+    final (riderMode, hasDestination) = ref.watch(
+      activeDeliveryMapControllerProvider.select(
+        (map) => (map.riderMode, map.phase != LocationPhase.none),
+      ),
+    );
 
     if (order == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -241,40 +132,50 @@ class _ActiveDeliveryMapScreenState
       return const _ActiveDeliveryGoneScreen();
     }
 
-    if (!_markersWarmed) {
-      return const Scaffold(
-        backgroundColor: AppColors.white,
-        body: Center(
-          child: CircularProgressIndicator(color: AppColors.charcoal),
-        ),
-      );
-    }
-
-    final Set<String> inTransitIds = activeDelivery.batch
-        .where((DeliveryOrder o) => o.assignmentStatus == AssignmentStatus.inTransit)
-        .map((DeliveryOrder o) => o.orderId)
-        .toSet();
-    final bool otherStopsChanged = !setEquals(_appliedInTransitIds, inTransitIds);
-
+    final stops = {
+      for (final stop in activeDelivery.batch)
+        if (stop.assignmentStatus == AssignmentStatus.inTransit)
+          stop.orderId: stop.customerPoint,
+    };
     if (order.orderId != _appliedOrderId ||
         order.assignmentStatus != _appliedStatus ||
-        otherStopsChanged) {
-      final bool phaseChanged = _appliedOrderId == order.orderId &&
-          _appliedStatus != order.assignmentStatus;
+        order.storeAddress != _appliedStore ||
+        order.customerAddress != _appliedCustomer ||
+        !mapEquals(_appliedStops, stops)) {
+      final phaseChanged = _appliedStatus != order.assignmentStatus;
       _appliedOrderId = order.orderId;
       _appliedStatus = order.assignmentStatus;
-      _appliedInTransitIds = inTransitIds;
-      if (phaseChanged) {
-        ref.read<CameraDirector>(cameraDirectorProvider).resetPhaseFit();
-      }
+      _appliedStore = order.storeAddress;
+      _appliedCustomer = order.customerAddress;
+      _appliedStops = stops;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _applyOrderToMap(order);
         if (phaseChanged) {
-          unawaited(_maybeAutoFit());
+          final manager = ref.read(locationLifecycleManagerProvider);
+          switch (order.assignmentStatus) {
+            case AssignmentStatus.assigned:
+            case AssignmentStatus.accepted:
+              unawaited(
+                manager.ensureActiveDelivery(LocationProfile.acceptedToStore),
+              );
+            case AssignmentStatus.inTransit:
+              unawaited(
+                manager.ensureActiveDelivery(
+                  LocationProfile.inTransitToCustomer,
+                ),
+              );
+            case AssignmentStatus.delivered:
+            case AssignmentStatus.cancelled:
+              unawaited(manager.onDeliveryEnded());
+          }
         }
       });
     }
+
+    ref.listen(storeInfoProvider, (_, next) {
+      if (next.hasValue) _applyOrderToMap(order);
+    });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -289,53 +190,98 @@ class _ActiveDeliveryMapScreenState
       },
       child: Scaffold(
         backgroundColor: AppColors.white,
-        body: Column(
-          children: <Widget>[
-            // Map + overlay controls fill all available space above the panel.
-            Expanded(
-              child: Stack(
-                children: <Widget>[
-                  Positioned.fill(
-                    child: _MapLayer(
-                      order: order,
-                      mapController: _mapController,
-                      onMapReady: () {
-                        _mapReady = true;
-                        WidgetsBinding.instance.addPostFrameCallback((_) {
-                          unawaited(_maybeAutoFit());
-                        });
-                      },
-                      onUserPan: _onUserPan,
+        body: LayoutBuilder(
+          builder: (context, constraints) => Column(
+            children: <Widget>[
+              // Map + overlay controls fill all available space above the panel.
+              Expanded(
+                child: Stack(
+                  children: <Widget>[
+                    Positioned.fill(
+                      child: OlaDeliveryMap(orderId: order.orderId),
                     ),
-                  ),
-                  Positioned(
-                    top: MediaQuery.viewPaddingOf(context).top + 12,
-                    left: 16,
-                    right: 16,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        _NavTopBar(status: order.assignmentStatus),
-                        const SizedBox(height: 8),
-                        const _StopsStrip(),
-                      ],
+                    if (riderMode)
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        height: MediaQuery.viewPaddingOf(context).top,
+                        child: const ColoredBox(
+                          color: RiderGuidanceBanner.background,
+                        ),
+                      ),
+                    Positioned(
+                      top: MediaQuery.viewPaddingOf(context).top + 12,
+                      left: 16,
+                      right: 16,
+                      child: riderMode
+                          ? RiderGuidanceBanner(
+                              onExit: () => _setRiderMode(false),
+                            )
+                          : Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                _NavTopBar(status: order.assignmentStatus),
+                                Align(
+                                  alignment: Alignment.centerRight,
+                                  child: FilledButton.icon(
+                                    onPressed: hasDestination
+                                        ? () => _setRiderMode(true)
+                                        : null,
+                                    icon: const Icon(
+                                      Icons.navigation_outlined,
+                                      size: 18,
+                                    ),
+                                    label: const Text('Rider Mode'),
+                                  ),
+                                ),
+                                const _StopsStrip(),
+                              ],
+                            ),
                     ),
-                  ),
-                  // Floating recenter button — bottom-right, clear of panel.
-                  Positioned(
-                    right: 16,
-                    bottom: 16,
-                    child: _RecenterButton(onPressed: _onRecenterPressed),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            // Fixed step-action panel anchored to the bottom.
-            _StepActionPanel(order: order),
-          ],
+              if (!riderMode)
+                Material(
+                  color: AppColors.white,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _OrderPanelHandle(
+                        expanded: _orderPanelOpen,
+                        onChanged: (expanded) =>
+                            setState(() => _orderPanelOpen = expanded),
+                      ),
+                      AnimatedSize(
+                        duration: MediaQuery.disableAnimationsOf(context)
+                            ? Duration.zero
+                            : const Duration(milliseconds: 180),
+                        alignment: Alignment.topCenter,
+                        child: _orderPanelOpen
+                            ? ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxHeight: constraints.maxHeight * 0.54,
+                                ),
+                                child: SingleChildScrollView(
+                                  child: _StepActionPanel(order: order),
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
+  }
+
+  void _setRiderMode(bool enabled) {
+    if (!enabled) setState(() => _orderPanelOpen = true);
+    ref.read(activeDeliveryMapControllerProvider).setRiderMode(enabled);
   }
 
   void _maybeShowCompletionSummary(DeliveryOrder order) {
@@ -345,7 +291,8 @@ class _ActiveDeliveryMapScreenState
     _summaryShownForOrderId = order.orderId;
     _summaryVisible = true;
     final BuildContext rootContext = context;
-    final double totalToday = ref
+    final double totalToday =
+        ref
             .read(homeDashboardControllerProvider)
             .earningsToday
             ?.totalEarnings ??
@@ -368,111 +315,6 @@ class _ActiveDeliveryMapScreenState
 }
 
 // ---------------------------------------------------------------------------
-// Map layer
-// ---------------------------------------------------------------------------
-
-class _MapLayer extends ConsumerWidget {
-  const _MapLayer({
-    required this.order,
-    required this.mapController,
-    required this.onMapReady,
-    required this.onUserPan,
-  });
-
-  final DeliveryOrder order;
-  final MapController mapController;
-  final VoidCallback onMapReady;
-  final VoidCallback onUserPan;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final ValueNotifier<GeoPoint?> rider =
-        ref.read<ValueNotifier<GeoPoint?>>(riderLocationNotifierProvider);
-
-    return ValueListenableBuilder<GeoPoint?>(
-      valueListenable: rider,
-      builder: (BuildContext context, GeoPoint? riderPos, _) {
-        return _MapStateBuilder(
-          order: order,
-          riderPos: riderPos,
-          mapController: mapController,
-          onMapReady: onMapReady,
-          onUserPan: onUserPan,
-        );
-      },
-    );
-  }
-}
-
-class _MapStateBuilder extends ConsumerWidget {
-  const _MapStateBuilder({
-    required this.order,
-    required this.riderPos,
-    required this.mapController,
-    required this.onMapReady,
-    required this.onUserPan,
-  });
-
-  final DeliveryOrder order;
-  final GeoPoint? riderPos;
-  final MapController mapController;
-  final VoidCallback onMapReady;
-  final VoidCallback onUserPan;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final ActiveDeliveryMapController map = ref
-        .watch<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider);
-    final CachedTileProvider tileProvider =
-        ref.watch<CachedTileProvider>(cachedTileProviderProvider);
-    final Env env = ref.watch<Env>(envProvider);
-
-    final GeoPoint seed = riderPos ?? map.storePosition ?? _defaultTarget;
-
-    return FlutterMap(
-      mapController: mapController,
-      options: MapOptions(
-        initialCenter: seed.toLatLng(),
-        initialZoom: 14,
-        minZoom: 3,
-        maxZoom: 18,
-        interactionOptions: const InteractionOptions(
-          flags: InteractiveFlag.pinchZoom |
-              InteractiveFlag.drag |
-              InteractiveFlag.doubleTapZoom |
-              InteractiveFlag.flingAnimation,
-        ),
-        onMapReady: onMapReady,
-        onPositionChanged: (MapCamera camera, bool hasGesture) {
-          if (hasGesture) {
-            onUserPan();
-          }
-        },
-      ),
-      children: <Widget>[
-        TileLayer(
-          urlTemplate: env.tileUrlTemplate,
-          userAgentPackageName: 'com.grolin.rider',
-          tileProvider: tileProvider,
-          maxNativeZoom: 18,
-          maxZoom: 19,
-        ),
-        PolylineLayer(polylines: map.polylines),
-        MarkerLayer(markers: map.markerWidgets),
-        const RichAttributionWidget(
-          alignment: AttributionAlignment.bottomLeft,
-          attributions: <SourceAttribution>[
-            TextSourceAttribution('OpenStreetMap contributors'),
-          ],
-        ),
-      ],
-    );
-  }
-}
-
-const GeoPoint _defaultTarget = GeoPoint(12.9716, 77.5946);
-
-// ---------------------------------------------------------------------------
 // Top navigation bar (status + ETA card)
 // ---------------------------------------------------------------------------
 
@@ -487,7 +329,9 @@ class _NavTopBar extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final ActiveDeliveryMapController map = ref
-        .watch<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider);
+        .watch<ActiveDeliveryMapController>(
+          activeDeliveryMapControllerProvider,
+        );
 
     final (String label, Color dotColor) = switch (status) {
       AssignmentStatus.assigned => ('New offer', AppColors.warning),
@@ -529,8 +373,9 @@ class _NavTopBar extends ConsumerWidget {
                   child: Text(
                     label,
                     overflow: TextOverflow.ellipsis,
-                    style: AppTypography.label
-                        .copyWith(color: AppColors.charcoal),
+                    style: AppTypography.label.copyWith(
+                      color: AppColors.charcoal,
+                    ),
                   ),
                 ),
               ],
@@ -551,8 +396,9 @@ class _NavTopBar extends ConsumerWidget {
                 const SizedBox(width: 6),
                 Text(
                   '$distanceLabel · ${etaMin}m',
-                  style: AppTypography.label
-                      .copyWith(color: AppColors.charcoal),
+                  style: AppTypography.label.copyWith(
+                    color: AppColors.charcoal,
+                  ),
                 ),
               ],
             ),
@@ -626,15 +472,16 @@ class _StopsStrip extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final List<DeliveryStopInfo> stops = ref
-        .watch<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider)
-        .stops;
+    final map = ref.watch(activeDeliveryMapControllerProvider);
+    final stops = map.stops;
     // Nothing to compare when there's only one (or zero) stop — the
     // normal single-destination map/panel already covers that case.
     if (stops.length < 2) return const SizedBox.shrink();
 
     final List<DeliveryStopInfo> sorted = List<DeliveryStopInfo>.of(stops)
-      ..sort((DeliveryStopInfo a, DeliveryStopInfo b) => a.rank.compareTo(b.rank));
+      ..sort(
+        (DeliveryStopInfo a, DeliveryStopInfo b) => a.rank.compareTo(b.rank),
+      );
 
     return SizedBox(
       height: 40,
@@ -647,16 +494,20 @@ class _StopsStrip extends ConsumerWidget {
         controller: ScrollController(),
         scrollDirection: Axis.horizontal,
         itemCount: sorted.length,
-        separatorBuilder: (BuildContext context, int index) => const SizedBox(width: 8),
+        separatorBuilder: (BuildContext context, int index) =>
+            const SizedBox(width: 8),
         itemBuilder: (BuildContext context, int index) {
           final DeliveryStopInfo stop = sorted[index];
           return _StopChip(
             stop: stop,
+            roadDistanceMeters: map.roadDistanceToStop(stop.rank),
             onTap: stop.isFocused
                 ? null
                 : () => ref
-                    .read<ActiveDeliveryController>(activeDeliveryControllerProvider)
-                    .focusOrder(stop.order.orderId),
+                      .read<ActiveDeliveryController>(
+                        activeDeliveryControllerProvider,
+                      )
+                      .focusOrder(stop.order.orderId),
           );
         },
       ),
@@ -665,9 +516,14 @@ class _StopsStrip extends ConsumerWidget {
 }
 
 class _StopChip extends StatelessWidget {
-  const _StopChip({required this.stop, required this.onTap});
+  const _StopChip({
+    required this.stop,
+    required this.roadDistanceMeters,
+    required this.onTap,
+  });
 
   final DeliveryStopInfo stop;
+  final double? roadDistanceMeters;
   final VoidCallback? onTap;
 
   static String _distanceLabel(double? meters) {
@@ -678,7 +534,7 @@ class _StopChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final String distance = _distanceLabel(stop.distanceMeters);
+    final String distance = _distanceLabel(roadDistanceMeters);
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -699,7 +555,9 @@ class _StopChip extends StatelessWidget {
                 child: Text(
                   '${stop.rank}',
                   style: AppTypography.micro.copyWith(
-                    color: stop.isFocused ? AppColors.white : AppColors.charcoal,
+                    color: stop.isFocused
+                        ? AppColors.white
+                        : AppColors.charcoal,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -723,25 +581,61 @@ class _StopChip extends StatelessWidget {
   }
 }
 
-class _RecenterButton extends ConsumerWidget {
-  const _RecenterButton({required this.onPressed});
+class _OrderPanelHandle extends StatefulWidget {
+  const _OrderPanelHandle({required this.expanded, required this.onChanged});
 
-  final VoidCallback onPressed;
+  final bool expanded;
+  final ValueChanged<bool> onChanged;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    return Material(
-      color: AppColors.white,
-      shape: const CircleBorder(),
-      elevation: 6,
-      shadowColor: const Color(0x33000000),
-      child: InkWell(
-        customBorder: const CircleBorder(),
-        onTap: onPressed,
-        child: const SizedBox(
-          width: 48,
-          height: 48,
-          child: Icon(Icons.my_location, color: AppColors.black, size: 22),
+  State<_OrderPanelHandle> createState() => _OrderPanelHandleState();
+}
+
+class _OrderPanelHandleState extends State<_OrderPanelHandle> {
+  double _dragDistance = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final expanded = widget.expanded;
+    final label = expanded ? 'Collapse order details' : 'Show order details';
+    return SafeArea(
+      top: false,
+      bottom: !expanded,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onVerticalDragStart: (_) => _dragDistance = 0,
+        onVerticalDragUpdate: (details) => _dragDistance += details.delta.dy,
+        onVerticalDragEnd: (details) {
+          final velocity = details.primaryVelocity ?? 0;
+          if (_dragDistance.abs() >= 22) {
+            widget.onChanged(_dragDistance < 0);
+          } else if (velocity.abs() >= 250) {
+            widget.onChanged(velocity < 0);
+          }
+        },
+        child: Semantics(
+          label: label,
+          button: true,
+          child: InkWell(
+            onTap: () => widget.onChanged(!expanded),
+            child: SizedBox(
+              width: double.infinity,
+              height: 48,
+              child: Center(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      expanded
+                          ? Icons.keyboard_arrow_down
+                          : Icons.keyboard_arrow_up,
+                    ),
+                    Text(expanded ? 'Order details' : 'Show order details'),
+                  ],
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -808,9 +702,7 @@ class _StepActionPanel extends StatelessWidget {
           _StepProgressBar(status: order.assignmentStatus),
           _PanelHeader(order: order),
           _PhaseBody(order: order),
-          SizedBox(
-            height: MediaQuery.viewPaddingOf(context).bottom + 16,
-          ),
+          SizedBox(height: MediaQuery.viewPaddingOf(context).bottom + 16),
         ],
       ),
     );
@@ -825,7 +717,8 @@ class _StepProgressBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bool pickupDone = status == AssignmentStatus.inTransit ||
+    final bool pickupDone =
+        status == AssignmentStatus.inTransit ||
         status == AssignmentStatus.delivered;
     final bool deliverDone = status == AssignmentStatus.delivered;
 
@@ -833,23 +726,11 @@ class _StepProgressBar extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 20),
       child: Row(
         children: <Widget>[
-          _StepDot(
-            active: true,
-            done: pickupDone,
-            label: 'Pickup',
-          ),
+          _StepDot(active: true, done: pickupDone, label: 'Pickup'),
           Expanded(child: _StepLine(active: pickupDone)),
-          _StepDot(
-            active: pickupDone,
-            done: deliverDone,
-            label: 'Deliver',
-          ),
+          _StepDot(active: pickupDone, done: deliverDone, label: 'Deliver'),
           Expanded(child: _StepLine(active: deliverDone)),
-          _StepDot(
-            active: deliverDone,
-            done: deliverDone,
-            label: 'Done',
-          ),
+          _StepDot(active: deliverDone, done: deliverDone, label: 'Done'),
         ],
       ),
     );
@@ -872,8 +753,8 @@ class _StepDot extends StatelessWidget {
     final Color dotColor = done
         ? AppColors.success
         : active
-            ? AppColors.black
-            : AppColors.border;
+        ? AppColors.black
+        : AppColors.border;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -881,10 +762,7 @@ class _StepDot extends StatelessWidget {
         Container(
           width: 20,
           height: 20,
-          decoration: BoxDecoration(
-            color: dotColor,
-            shape: BoxShape.circle,
-          ),
+          decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
           child: done
               ? const Icon(Icons.check, size: 12, color: AppColors.white)
               : null,
@@ -894,8 +772,7 @@ class _StepDot extends StatelessWidget {
           label,
           style: AppTypography.micro.copyWith(
             color: active ? AppColors.charcoal : AppColors.muted,
-            fontWeight:
-                active ? FontWeight.w600 : FontWeight.normal,
+            fontWeight: active ? FontWeight.w600 : FontWeight.normal,
           ),
         ),
       ],
@@ -926,8 +803,7 @@ class _PanelHeader extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final bool commissionEnabled =
-        ref.watch(riderProfileProvider).asData?.value.commissionEnabled ??
-            true;
+        ref.watch(riderProfileProvider).asData?.value.commissionEnabled ?? true;
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 12, 8, 4),
       child: Row(
@@ -945,8 +821,7 @@ class _PanelHeader extends ConsumerWidget {
                   commissionEnabled
                       ? '₹${order.riderEarning.toStringAsFixed(0)}'
                       : 'In progress',
-                  style:
-                      AppTypography.title.copyWith(color: AppColors.black),
+                  style: AppTypography.title.copyWith(color: AppColors.black),
                 ),
               ],
             ),
@@ -961,7 +836,6 @@ class _PanelHeader extends ConsumerWidget {
     );
   }
 }
-
 
 class _ApproximateLocationBanner extends StatelessWidget {
   const _ApproximateLocationBanner();
@@ -999,9 +873,9 @@ class _PhaseBody extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final bool customerApprox = ref.watch<ActiveDeliveryMapController>(
-      activeDeliveryMapControllerProvider,
-    ).customerLocationApproximate;
+    final bool customerApprox = ref
+        .watch<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider)
+        .customerLocationApproximate;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -1014,8 +888,7 @@ class _PhaseBody extends ConsumerWidget {
             const _ApproximateLocationBanner(),
           switch (order.assignmentStatus) {
             AssignmentStatus.assigned ||
-            AssignmentStatus.accepted =>
-              _AcceptedSheet(order: order),
+            AssignmentStatus.accepted => _AcceptedSheet(order: order),
             AssignmentStatus.inTransit => _InTransitSheet(order: order),
             AssignmentStatus.delivered => _DeliveredSheet(order: order),
             AssignmentStatus.cancelled => const SizedBox.shrink(),
@@ -1077,14 +950,15 @@ class _AcceptedSheet extends ConsumerWidget {
   }
 
   Future<void> _onNavigate(WidgetRef ref, double lat, double lng) async {
-    final ExternalNavigationLauncher launcher =
-        ref.read<ExternalNavigationLauncher>(externalNavLauncherProvider);
+    final ExternalNavigationLauncher launcher = ref
+        .read<ExternalNavigationLauncher>(externalNavLauncherProvider);
     await launcher.openDrivingDirections(destLat: lat, destLng: lng);
   }
 
   Future<void> _onCall(WidgetRef ref, String phone) async {
-    final UrlLauncherDelegate launcher =
-        ref.read<UrlLauncherDelegate>(urlLauncherDelegateProvider);
+    final UrlLauncherDelegate launcher = ref.read<UrlLauncherDelegate>(
+      urlLauncherDelegateProvider,
+    );
     final Uri uri = Uri(scheme: 'tel', path: phone);
     if (await launcher.canLaunch(uri)) {
       await launcher.launch(uri, mode: ul.LaunchMode.externalApplication);
@@ -1108,11 +982,12 @@ class _InTransitSheet extends ConsumerWidget {
     final List<DeliveryStopInfo> stops = ref
         .watch<ActiveDeliveryMapController>(activeDeliveryMapControllerProvider)
         .stops;
-    final ActiveDeliveryController deliveryController =
-        ref.watch<ActiveDeliveryController>(activeDeliveryControllerProvider);
+    final ActiveDeliveryController deliveryController = ref
+        .watch<ActiveDeliveryController>(activeDeliveryControllerProvider);
     final bool isCod = order.paymentMethod.toUpperCase() == 'COD';
-    final CollectedPayment? collected =
-        deliveryController.collectedPaymentFor(order.orderId);
+    final CollectedPayment? collected = deliveryController.collectedPaymentFor(
+      order.orderId,
+    );
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20),
       child: Column(
@@ -1219,11 +1094,13 @@ class _InTransitSheet extends ConsumerWidget {
     double lat,
     double lng,
   ) async {
-    final ExternalNavigationLauncher launcher =
-        ref.read<ExternalNavigationLauncher>(externalNavLauncherProvider);
+    final ExternalNavigationLauncher launcher = ref
+        .read<ExternalNavigationLauncher>(externalNavLauncherProvider);
     if (stops.length > 1) {
       final List<DeliveryStopInfo> sorted = List<DeliveryStopInfo>.of(stops)
-        ..sort((DeliveryStopInfo a, DeliveryStopInfo b) => a.rank.compareTo(b.rank));
+        ..sort(
+          (DeliveryStopInfo a, DeliveryStopInfo b) => a.rank.compareTo(b.rank),
+        );
       await launcher.openMultiStopDirections(
         sorted.map((DeliveryStopInfo s) => s.position).toList(growable: false),
       );
@@ -1233,8 +1110,9 @@ class _InTransitSheet extends ConsumerWidget {
   }
 
   Future<void> _onCall(WidgetRef ref, String phone) async {
-    final UrlLauncherDelegate launcher =
-        ref.read<UrlLauncherDelegate>(urlLauncherDelegateProvider);
+    final UrlLauncherDelegate launcher = ref.read<UrlLauncherDelegate>(
+      urlLauncherDelegateProvider,
+    );
     final Uri uri = Uri(scheme: 'tel', path: phone);
     if (await launcher.canLaunch(uri)) {
       await launcher.launch(uri, mode: ul.LaunchMode.externalApplication);
@@ -1246,8 +1124,10 @@ class _InTransitSheet extends ConsumerWidget {
   /// button un-disables. Only reachable for COD orders — see the `isCod`
   /// gate in [build].
   Future<void> _onCollectPayment(BuildContext context, WidgetRef ref) async {
-    final CollectedPayment? payment =
-        await showCollectPaymentSheet(context, order);
+    final CollectedPayment? payment = await showCollectPaymentSheet(
+      context,
+      order,
+    );
     if (payment == null) return;
     ref
         .read<ActiveDeliveryController>(activeDeliveryControllerProvider)
@@ -1259,8 +1139,9 @@ class _InTransitSheet extends ConsumerWidget {
     CollectedPayment? collected,
     WidgetRef ref,
   ) async {
-    final ScaffoldMessengerState? messenger =
-        ScaffoldMessenger.maybeOf(context);
+    final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(
+      context,
+    );
 
     final DeliveryResult result = await ref
         .read<ActiveDeliveryController>(activeDeliveryControllerProvider)
@@ -1282,11 +1163,15 @@ class _InTransitSheet extends ConsumerWidget {
   }
 
   Future<void> _onDemoComplete(BuildContext context, WidgetRef ref) async {
-    final ScaffoldMessengerState? messenger =
-        ScaffoldMessenger.maybeOf(context);
+    final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(
+      context,
+    );
     final Env env = ref.read<Env>(envProvider);
-    final DeliveryOutcome outcome =
-        await showDemoCompleteSheet(context, order, env: env);
+    final DeliveryOutcome outcome = await showDemoCompleteSheet(
+      context,
+      order,
+      env: env,
+    );
     switch (outcome) {
       case DeliveryOutcomeDelivered():
       case DeliveryOutcomeCancelled():
@@ -1304,12 +1189,15 @@ class _InTransitSheet extends ConsumerWidget {
     if (reason == null) return;
     if (!context.mounted) return;
 
-    final ScaffoldMessengerState? messenger =
-        ScaffoldMessenger.maybeOf(context);
-    final ActiveDeliveryController controller =
-        ref.read<ActiveDeliveryController>(activeDeliveryControllerProvider);
-    final bool cancelled =
-        await controller.cancelDelivery(order.orderId, reason.wire);
+    final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(
+      context,
+    );
+    final ActiveDeliveryController controller = ref
+        .read<ActiveDeliveryController>(activeDeliveryControllerProvider);
+    final bool cancelled = await controller.cancelDelivery(
+      order.orderId,
+      reason.wire,
+    );
     if (!cancelled) {
       messenger?.showSnackBar(
         const SnackBar(content: Text('Could not cancel delivery. Try again')),
@@ -1326,8 +1214,7 @@ class _DeliveredSheet extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final bool commissionEnabled =
-        ref.watch(riderProfileProvider).asData?.value.commissionEnabled ??
-            true;
+        ref.watch(riderProfileProvider).asData?.value.commissionEnabled ?? true;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20),
       child: Column(
@@ -1344,21 +1231,20 @@ class _DeliveredSheet extends ConsumerWidget {
               children: <Widget>[
                 Text(
                   'Delivered',
-                  style:
-                      AppTypography.heading.copyWith(color: AppColors.black),
+                  style: AppTypography.heading.copyWith(color: AppColors.black),
                 ),
                 if (commissionEnabled) ...<Widget>[
                   const SizedBox(height: 8),
                   Text(
                     'You earned',
-                    style:
-                        AppTypography.micro.copyWith(color: AppColors.muted),
+                    style: AppTypography.micro.copyWith(color: AppColors.muted),
                   ),
                   const SizedBox(height: 4),
                   Text(
                     '₹${order.riderEarning.toStringAsFixed(0)}',
-                    style: AppTypography.display
-                        .copyWith(color: AppColors.black),
+                    style: AppTypography.display.copyWith(
+                      color: AppColors.black,
+                    ),
                   ),
                 ],
               ],
@@ -1474,18 +1360,9 @@ class _PaymentMethodPill extends StatelessWidget {
             color: color,
           ),
           const SizedBox(width: 4),
-          Text(
-            label,
-            style: AppTypography.micro.copyWith(color: color),
-          ),
+          Text(label, style: AppTypography.micro.copyWith(color: color)),
         ],
       ),
     );
   }
 }
-
-// `ll` is imported above; the screen does not directly construct
-// `latlong2.LatLng` values, but the import keeps the link to the
-// geometry layer explicit for future maintenance.
-// ignore: unused_element
-typedef _MapLatLng = ll.LatLng;

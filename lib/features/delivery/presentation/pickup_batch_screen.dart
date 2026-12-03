@@ -40,8 +40,6 @@ class PickupBatchScreen extends ConsumerStatefulWidget {
 class _PickupBatchScreenState extends ConsumerState<PickupBatchScreen> {
   bool _loading = true;
   String? _error;
-  // TEMP DIAGNOSTIC — remove once the stuck-order investigation is closed.
-  String _debugInfo = '(no refresh yet)';
 
   @override
   void initState() {
@@ -53,18 +51,20 @@ class _PickupBatchScreenState extends ConsumerState<PickupBatchScreen> {
   /// batch is fresh the moment this screen opens, independent of
   /// whatever the background socket reconciliation has caught up to yet.
   Future<void> _refresh() async {
+    if (!mounted) return;
     setState(() {
       _loading = true;
       _error = null;
     });
-    final StringBuffer dbg = StringBuffer();
-    dbg.writeln('refresh @ ${DateTime.now().toIso8601String()}');
     try {
-      final DeliveryRepository repository = ref.read(deliveryRepositoryProvider);
+      final DeliveryRepository repository = ref.read(
+        deliveryRepositoryProvider,
+      );
       final List<DeliveryOrder> orders = await repository.getOrders();
-      dbg.writeln('fetched: ${orders.length} -> ${orders.map((o) => '${o.orderId.substring(0, 8)}:${o.assignmentStatus}').join(', ')}');
-      final ActiveDeliveryController active = ref.read(activeDeliveryControllerProvider);
-      dbg.writeln('batch BEFORE: ${active.batch.length} -> ${active.batch.map((o) => o.orderId.substring(0, 8)).join(', ')}');
+      if (!mounted) return;
+      final ActiveDeliveryController active = ref.read(
+        activeDeliveryControllerProvider,
+      );
       final Set<String> freshIds = <String>{};
       for (final DeliveryOrder order in orders) {
         if (order.assignmentStatus == AssignmentStatus.accepted ||
@@ -81,28 +81,29 @@ class _PickupBatchScreenState extends ConsumerState<PickupBatchScreen> {
       // included, since it re-runs this same loop. This is the screen
       // the rider is looking at during pickup, so it's the one place a
       // stuck "NEEDS SCAN" card was actually being seen.
-      int pruned = 0;
       for (final DeliveryOrder order in active.batch.toList()) {
         if (!freshIds.contains(order.orderId)) {
           active.remove(order.orderId);
-          pruned++;
         }
       }
-      dbg.writeln('pruned: $pruned, batch AFTER: ${active.batch.length}');
-      final PickupSessionController session = ref.read(pickupSessionControllerProvider);
+      final PickupSessionController session = ref.read(
+        pickupSessionControllerProvider,
+      );
       session.syncFromBatch(active.batch);
       await _reconcilePendingScans(active.batch, session, repository);
-      dbg.writeln('batch FINAL: ${active.batch.length}');
     } catch (e, stack) {
-      dbg.writeln('EXCEPTION: $e');
-      AppLogger.warn(LogTopic.delivery, 'Pickup batch refresh failed', error: e, stackTrace: stack);
-      if (mounted) setState(() => _error = 'Could not load your orders. Pull to retry.');
+      AppLogger.warn(
+        LogTopic.delivery,
+        'Pickup batch refresh failed',
+        error: e,
+        stackTrace: stack,
+      );
+      if (mounted) {
+        setState(() => _error = 'Could not load your orders. Pull to retry.');
+      }
     } finally {
       if (mounted) {
-        setState(() {
-          _loading = false;
-          _debugInfo = dbg.toString();
-        });
+        setState(() => _loading = false);
       }
     }
   }
@@ -122,12 +123,15 @@ class _PickupBatchScreenState extends ConsumerState<PickupBatchScreen> {
     DeliveryRepository repository,
   ) async {
     final List<DeliveryOrder> candidates = batch
-        .where((DeliveryOrder o) => session.statusFor(o.orderId) == PickupScanStatus.needsScan)
+        .where(
+          (DeliveryOrder o) =>
+              session.statusFor(o.orderId) == PickupScanStatus.needsScan,
+        )
         .toList(growable: false);
     for (final DeliveryOrder order in candidates) {
       try {
-        final PickupVerification verification =
-            await repository.getPendingChecklist(order.orderId);
+        final PickupVerification verification = await repository
+            .getPendingChecklist(order.orderId);
         session.markVerified(order.orderId, verification);
       } on ApiException catch (e, stack) {
         if (e.backendCode != 'NO_PENDING_CHECKLIST') {
@@ -145,8 +149,9 @@ class _PickupBatchScreenState extends ConsumerState<PickupBatchScreen> {
     }
   }
 
-  void _scanNext() {
-    unawaited(context.push(AppRoutes.qrScan));
+  Future<void> _scanNext() async {
+    await context.push<void>(AppRoutes.qrScan);
+    if (mounted) await _refresh();
   }
 
   /// Reopens the checklist for an already-[PickupScanStatus.verified]
@@ -157,20 +162,24 @@ class _PickupBatchScreenState extends ConsumerState<PickupBatchScreen> {
   /// (already verified), and "Start Deliveries" stays disabled forever
   /// since it requires at least one order actually picked up.
   Future<void> _reviewChecklist(DeliveryOrder order) async {
-    final PickupSessionController session = ref.read(pickupSessionControllerProvider);
+    final PickupSessionController session = ref.read(
+      pickupSessionControllerProvider,
+    );
     PickupVerification? verification = session.verificationFor(order.orderId);
     if (verification == null) {
       // Local cache lost (app restarted between scan and confirm, or a
       // second device) — re-fetch from the backend rather than assuming
       // it needs a rescan.
       try {
-        final DeliveryRepository repository = ref.read(deliveryRepositoryProvider);
+        final DeliveryRepository repository = ref.read(
+          deliveryRepositoryProvider,
+        );
         verification = await repository.getPendingChecklist(order.orderId);
         session.markVerified(order.orderId, verification);
       } on ApiException {
         // Nothing pending server-side either — only remaining option is
         // a fresh scan.
-        _scanNext();
+        await _scanNext();
         return;
       }
     }
@@ -179,20 +188,29 @@ class _PickupBatchScreenState extends ConsumerState<PickupBatchScreen> {
   }
 
   void _startDeliveries() {
-    final ActiveDeliveryController active = ref.read(activeDeliveryControllerProvider);
-    final PickupSessionController session = ref.read(pickupSessionControllerProvider);
+    final ActiveDeliveryController active = ref.read(
+      activeDeliveryControllerProvider,
+    );
+    final PickupSessionController session = ref.read(
+      pickupSessionControllerProvider,
+    );
 
     // Focus the first stop of the real nearest-neighbor route (item
     // 8/9): Express orders before standard/scheduled ones, then
     // whichever is actually closest to the rider right now — not just
     // whichever happens to be first in the batch.
-    final GeoPoint? riderPosition =
-        ref.read<ValueNotifier<GeoPoint?>>(riderLocationNotifierProvider).value;
+    final GeoPoint? riderPosition = ref
+        .read<ValueNotifier<GeoPoint?>>(riderLocationNotifierProvider)
+        .value;
     final List<DeliveryOrder> readyToDeliver = active.batch
-        .where((DeliveryOrder o) => o.assignmentStatus == AssignmentStatus.inTransit)
+        .where(
+          (DeliveryOrder o) => o.assignmentStatus == AssignmentStatus.inTransit,
+        )
         .toList();
-    final List<DeliveryOrder> sequenced =
-        DeliveryOrder.sequenceRoute(readyToDeliver, riderPosition);
+    final List<DeliveryOrder> sequenced = DeliveryOrder.sequenceRoute(
+      readyToDeliver,
+      riderPosition,
+    );
     if (sequenced.isNotEmpty) {
       active.focusOrder(sequenced.first.orderId);
     }
@@ -202,11 +220,18 @@ class _PickupBatchScreenState extends ConsumerState<PickupBatchScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final ActiveDeliveryController active = ref.watch(activeDeliveryControllerProvider);
-    final PickupSessionController session = ref.watch(pickupSessionControllerProvider);
+    final ActiveDeliveryController active = ref.watch(
+      activeDeliveryControllerProvider,
+    );
+    final PickupSessionController session = ref.watch(
+      pickupSessionControllerProvider,
+    );
     final List<DeliveryOrder> batch = active.batch;
-    final int pickedUp =
-        batch.where((DeliveryOrder o) => o.assignmentStatus == AssignmentStatus.inTransit).length;
+    final int pickedUp = batch
+        .where(
+          (DeliveryOrder o) => o.assignmentStatus == AssignmentStatus.inTransit,
+        )
+        .length;
     final bool canStartDeliveries = pickedUp > 0;
 
     return Scaffold(
@@ -219,26 +244,9 @@ class _PickupBatchScreenState extends ConsumerState<PickupBatchScreen> {
           style: AppTypography.heading.copyWith(color: AppColors.charcoal),
         ),
       ),
-      body: Column(
-        children: <Widget>[
-          // TEMP DIAGNOSTIC — remove once the stuck-order investigation
-          // is closed.
-          Container(
-            width: double.infinity,
-            color: Colors.yellow.shade100,
-            padding: const EdgeInsets.all(8),
-            child: Text(
-              _debugInfo,
-              style: const TextStyle(fontSize: 10, fontFamily: 'monospace'),
-            ),
-          ),
-          Expanded(
-            child: RefreshIndicator(
-              onRefresh: _refresh,
-              child: _buildBody(batch, session),
-            ),
-          ),
-        ],
+      body: RefreshIndicator(
+        onRefresh: _refresh,
+        child: _buildBody(batch, session),
       ),
       bottomNavigationBar: SafeArea(
         child: Padding(

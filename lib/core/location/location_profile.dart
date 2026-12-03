@@ -16,8 +16,8 @@ import '../config/app_constants.dart';
 /// |-----------------------|----------|----------|------------|
 /// | offline               | (off)    | (off)    | 0          |
 /// | waitingOnline         | medium   | 75 m     | 2          |
-/// | acceptedToStore       | high     | 30 m     | 6          |
-/// | inTransitToCustomer   | high     | 20 m     | 12         |
+/// | acceptedToStore       | high     | 10 m     | 6          |
+/// | inTransitToCustomer   | high     | 5 m      | 12         |
 ///
 /// Kept platform-free (no Geolocator import) so unit tests don't need
 /// the platform plugin. Task 8.1 maps [LocationAccuracyTier] onto the

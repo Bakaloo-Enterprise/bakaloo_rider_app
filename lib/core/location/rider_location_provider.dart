@@ -21,7 +21,28 @@ import '../maps/geo_point.dart';
 /// [GeoPoint] directly.
 final Provider<ValueNotifier<GeoPoint?>> riderLocationNotifierProvider =
     Provider<ValueNotifier<GeoPoint?>>((Ref ref) {
-  final ValueNotifier<GeoPoint?> notifier = ValueNotifier<GeoPoint?>(null);
+      final ValueNotifier<GeoPoint?> notifier = ValueNotifier<GeoPoint?>(null);
+      ref.onDispose(notifier.dispose);
+      return notifier;
+    });
+
+/// Device measurements used for navigation. Dispatch continues to use raw coordinates.
+class RiderGpsFix {
+  const RiderGpsFix({
+    required this.position,
+    required this.accuracyMeters,
+    required this.timestamp,
+    this.travelBearing,
+  });
+
+  final GeoPoint position;
+  final double accuracyMeters;
+  final DateTime timestamp;
+  final double? travelBearing;
+}
+
+final riderGpsFixProvider = Provider<ValueNotifier<RiderGpsFix?>>((ref) {
+  final notifier = ValueNotifier<RiderGpsFix?>(null);
   ref.onDispose(notifier.dispose);
   return notifier;
 });

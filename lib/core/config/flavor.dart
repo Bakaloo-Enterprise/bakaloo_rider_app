@@ -11,7 +11,7 @@
 /// - [AppFlavor.prod]     - production builds, no dev affordances
 ///
 /// All three flavors point at the same live backend
-/// (`https://grolin.shotlin.in`); flavor only changes UX-level behavior.
+/// (`https://api.bakaloo.in`); flavor only changes UX-level behavior.
 ///
 /// Dart enums are sealed by construction, so external code cannot extend or
 /// add new cases. Use [parse] to resolve a wire value (e.g., the

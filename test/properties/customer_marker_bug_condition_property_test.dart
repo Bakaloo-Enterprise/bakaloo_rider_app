@@ -19,8 +19,9 @@
 
 import 'package:glados/glados.dart';
 
+import '../helpers/fake_ola_routes.dart';
+
 import 'package:bakaloo_rider_app/core/maps/geo_point.dart';
-import 'package:bakaloo_rider_app/core/maps/marker_assets.dart';
 import 'package:bakaloo_rider_app/features/delivery/application/active_delivery_map_controller.dart';
 import 'package:bakaloo_rider_app/features/delivery/domain/assignment_status.dart';
 import 'package:bakaloo_rider_app/features/delivery/domain/delivery_address.dart';
@@ -57,77 +58,76 @@ DeliveryOrder _orderWithNullCustomerCoords({
 }
 
 ActiveDeliveryMapController _newController() {
-  final MarkerAssets assets = MarkerAssets();
-  // ignore: invalid_use_of_visible_for_testing_member
-  assets.warmForTesting();
-  return ActiveDeliveryMapController(markerAssets: assets);
+  final controller = ActiveDeliveryMapController(routeLookup: fakeOlaRoute);
+  addTearDown(controller.dispose);
+  return controller;
 }
 
 void main() {
   group('Property 1: Bug Condition - Customer Marker at Rider Position', () {
     Glados<AssignmentStatus>(
-            any.choose<AssignmentStatus>(AssignmentStatus.values))
-        .test(
-      'Bug Condition: Customer marker should NOT be displayed when '
-      'customer coordinates are missing',
-      (AssignmentStatus status) {
-        MarkerAssets.resetForTesting();
-        final ActiveDeliveryMapController controller = _newController();
+      any.choose<AssignmentStatus>(AssignmentStatus.values),
+    ).test('Bug Condition: Customer marker should NOT be displayed when '
+        'customer coordinates are missing', (AssignmentStatus status) {
+      final ActiveDeliveryMapController controller = _newController();
 
-        const GeoPoint riderPos = GeoPoint(12.9716, 77.5946);
-        controller.updateRiderPosition(riderPos);
+      const GeoPoint riderPos = GeoPoint(12.9716, 77.5946);
+      controller.updateRiderPosition(riderPos);
 
-        final DeliveryOrder order = _orderWithNullCustomerCoords(
-          status: status,
-          storeLat: 12.97,
-          storeLng: 77.59,
-        );
+      final DeliveryOrder order = _orderWithNullCustomerCoords(
+        status: status,
+        storeLat: 12.97,
+        storeLng: 77.59,
+      );
 
-        controller.applyOrder(order, null);
+      controller.applyOrder(order, null);
 
+      expect(
+        controller.customerPosition,
+        isNull,
+        reason:
+            'customerPosition should be null when customer coordinates '
+            'are missing',
+      );
+
+      expect(
+        controller.markers.containsKey('customer'),
+        isFalse,
+        reason:
+            'markers should NOT contain a customer entry when '
+            'customer coordinates are missing',
+      );
+
+      expect(
+        controller.customerLocationApproximate,
+        isTrue,
+        reason:
+            'customerLocationApproximate should be true when customer '
+            'coordinates are missing',
+      );
+
+      if (status == AssignmentStatus.inTransit) {
         expect(
-          controller.customerPosition,
-          isNull,
-          reason: 'customerPosition should be null when customer coordinates '
-              'are missing',
+          controller.routeLines,
+          isEmpty,
+          reason:
+              'polylines should be empty when customer coordinates are '
+              'missing in IN_TRANSIT phase',
         );
-
         expect(
-          controller.markers.containsKey('customer'),
-          isFalse,
-          reason: 'markers should NOT contain a customer entry when '
-              'customer coordinates are missing',
+          controller.phase,
+          LocationPhase.none,
+          reason:
+              'phase should be none when customer coordinates are '
+              'missing in IN_TRANSIT phase',
         );
-
-        expect(
-          controller.customerLocationApproximate,
-          isTrue,
-          reason: 'customerLocationApproximate should be true when customer '
-              'coordinates are missing',
-        );
-
-        if (status == AssignmentStatus.inTransit) {
-          expect(
-            controller.polylines,
-            isEmpty,
-            reason: 'polylines should be empty when customer coordinates are '
-                'missing in IN_TRANSIT phase',
-          );
-          expect(
-            controller.phase,
-            LocationPhase.none,
-            reason: 'phase should be none when customer coordinates are '
-                'missing in IN_TRANSIT phase',
-          );
-        }
-      },
-    );
+      }
+    });
 
     Glados<int>(any.int).test(
       'Bug Condition: Customer marker should NOT follow rider movement '
       'when customer coordinates are missing',
       (int _) {
-        MarkerAssets.resetForTesting();
         final ActiveDeliveryMapController controller = _newController();
 
         const GeoPoint initialRiderPos = GeoPoint(12.9716, 77.5946);
@@ -148,14 +148,16 @@ void main() {
         expect(
           controller.customerPosition,
           isNull,
-          reason: 'customerPosition should remain null after rider movement '
+          reason:
+              'customerPosition should remain null after rider movement '
               'when customer coordinates are missing',
         );
 
         expect(
           controller.markers.containsKey('customer'),
           isFalse,
-          reason: 'markers should still NOT contain a customer entry '
+          reason:
+              'markers should still NOT contain a customer entry '
               'after rider movement',
         );
       },
@@ -165,7 +167,6 @@ void main() {
       'Bug Condition: Concrete example from design - IN_TRANSIT with null '
       'customer coordinates',
       (int _) {
-        MarkerAssets.resetForTesting();
         final ActiveDeliveryMapController controller = _newController();
 
         const GeoPoint riderPos = GeoPoint(12.9716, 77.5946);
@@ -182,7 +183,7 @@ void main() {
         expect(controller.customerPosition, isNull);
         expect(controller.markers.containsKey('customer'), isFalse);
         expect(controller.customerLocationApproximate, isTrue);
-        expect(controller.polylines, isEmpty);
+        expect(controller.routeLines, isEmpty);
         expect(controller.phase, LocationPhase.none);
       },
     );

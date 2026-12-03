@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart' as fm;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:bakaloo_rider_app/core/location/rider_location_provider.dart';
 import 'package:bakaloo_rider_app/core/maps/geo_point.dart';
-import 'package:bakaloo_rider_app/core/maps/marker_assets.dart';
+import 'package:bakaloo_rider_app/core/location/location_lifecycle_manager.dart';
+import 'package:bakaloo_rider_app/core/location/location_profile.dart';
 import 'package:bakaloo_rider_app/core/providers.dart';
 import 'package:bakaloo_rider_app/core/utils/external_nav_launcher.dart';
 import 'package:bakaloo_rider_app/features/delivery/application/active_delivery_controller.dart';
@@ -20,6 +20,9 @@ import 'package:bakaloo_rider_app/features/delivery/presentation/active_delivery
 import 'package:mocktail/mocktail.dart';
 
 import '../../helpers/recording_url_launcher.dart';
+import '../../helpers/fake_ola_routes.dart';
+
+class _MockLocationManager extends Mock implements LocationLifecycleManager {}
 
 class _MockDeliveryRepository extends Mock implements DeliveryRepository {}
 
@@ -58,46 +61,40 @@ DeliveryOrder _orderFor({
   );
 }
 
-Future<({
-  ActiveDeliveryController active,
-  ActiveDeliveryMapController map,
-  ValueNotifier<GeoPoint?> riderLocation,
-})> _pumpScreen(
-  WidgetTester tester, {
-  required DeliveryOrder initial,
-}) async {
+Future<
+  ({
+    ActiveDeliveryController active,
+    ActiveDeliveryMapController map,
+    ValueNotifier<GeoPoint?> riderLocation,
+  })
+>
+_pumpScreen(WidgetTester tester, {required DeliveryOrder initial}) async {
   final ActiveDeliveryController active = ActiveDeliveryController()
     ..setActiveDelivery(initial);
-  final ValueNotifier<GeoPoint?> riderLocation =
-      ValueNotifier<GeoPoint?>(const GeoPoint(12.95, 77.60));
+  final ValueNotifier<GeoPoint?> riderLocation = ValueNotifier<GeoPoint?>(
+    const GeoPoint(12.95, 77.60),
+  );
   final _MockDeliveryRepository repo = _MockDeliveryRepository();
   when(() => repo.getStoreInfo()).thenAnswer(
-    (_) async => StoreInfo(
-      name: 'Grolin',
-      address: 'Hub',
-      lat: 0,
-      lng: 0,
-    ),
+    (_) async => StoreInfo(name: 'Grolin', address: 'Hub', lat: 0, lng: 0),
   );
-  final MarkerAssets markerAssets = MarkerAssets();
-  // ignore: invalid_use_of_visible_for_testing_member
-  markerAssets.warmForTesting();
-  final ActiveDeliveryMapController map =
-      ActiveDeliveryMapController(markerAssets: markerAssets);
+  final map = ActiveDeliveryMapController(routeLookup: fakeOlaRoute);
+  final location = _MockLocationManager();
+  when(
+    () => location.ensureActiveDelivery(LocationProfile.acceptedToStore),
+  ).thenAnswer((_) async {});
+  when(
+    () => location.ensureActiveDelivery(LocationProfile.inTransitToCustomer),
+  ).thenAnswer((_) async {});
 
   await tester.pumpWidget(
     ProviderScope(
       overrides: <Override>[
-        activeDeliveryControllerProvider.overrideWith(
-          (Ref ref) => active,
-        ),
-        activeDeliveryMapControllerProvider.overrideWith(
-          (Ref ref) => map,
-        ),
-        markerAssetsProvider.overrideWithValue(markerAssets),
-        riderLocationNotifierProvider.overrideWith(
-          (Ref ref) => riderLocation,
-        ),
+        activeDeliveryControllerProvider.overrideWith((Ref ref) => active),
+        activeDeliveryMapControllerProvider.overrideWith((Ref ref) => map),
+        olaMapStyleProvider.overrideWith((ref) async => null),
+        locationLifecycleManagerProvider.overrideWithValue(location),
+        riderLocationNotifierProvider.overrideWith((Ref ref) => riderLocation),
         deliveryRepositoryProvider.overrideWithValue(repo),
         externalNavLauncherProvider.overrideWithValue(
           ExternalNavigationLauncher(delegate: RecordingUrlLauncher()),
@@ -116,29 +113,53 @@ Future<({
 }
 
 void main() {
-  setUp(() {
-    MarkerAssets.resetForTesting();
-  });
-
   testWidgets(
-    'ACCEPTED smoke test: screen renders without crashing for a fake '
-    'order in ACCEPTED status (R12.1)',
-    (WidgetTester tester) async {
-      final DeliveryOrder accepted = _orderFor(
-        status: AssignmentStatus.accepted,
-        store: const _Coords(12.97, 77.59),
-        customer: const _Coords(12.93, 77.62),
+    'Rider Mode hides collection and supports reopening or swiping down the panel',
+    (tester) async {
+      tester.view.physicalSize = const Size(393, 852);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await _pumpScreen(
+        tester,
+        initial: _orderFor(
+          status: AssignmentStatus.inTransit,
+          store: const _Coords(12.97, 77.59),
+          customer: const _Coords(12.93, 77.62),
+        ),
       );
-      await _pumpScreen(tester, initial: accepted);
 
-      expect(find.byType(ActiveDeliveryMapScreen), findsOneWidget);
-      expect(find.byType(fm.FlutterMap), findsOneWidget);
-      expect(find.text('Mark as picked up'), findsOneWidget);
+      expect(find.text('Collect payment'), findsOneWidget);
+      await tester.tap(find.text('Rider Mode'));
+      await tester.pumpAndSettle();
+      expect(find.text('Collect payment'), findsNothing);
+      expect(find.text('Turn details unavailable'), findsOneWidget);
+      await tester.tap(find.text('Turn off'));
+      await tester.pumpAndSettle();
+      expect(find.text('Collect payment'), findsOneWidget);
+
+      await tester.drag(find.text('Order details'), const Offset(0, 80));
+      await tester.pumpAndSettle();
+      expect(find.text('Collect payment'), findsNothing);
+      await tester.tap(find.text('Show order details'));
+      await tester.pumpAndSettle();
+      expect(find.text('Collect payment'), findsOneWidget);
     },
-    // Network access for tile loads is unsafe under flutter_test;
-    // covered by integration_test.
-    skip: true,
   );
+
+  testWidgets('ACCEPTED smoke test: screen renders without crashing for a fake '
+      'order in ACCEPTED status (R12.1)', (WidgetTester tester) async {
+    final DeliveryOrder accepted = _orderFor(
+      status: AssignmentStatus.accepted,
+      store: const _Coords(12.97, 77.59),
+      customer: const _Coords(12.93, 77.62),
+    );
+    await _pumpScreen(tester, initial: accepted);
+
+    expect(find.byType(ActiveDeliveryMapScreen), findsOneWidget);
+    expect(find.text('Ola Maps is unavailable'), findsOneWidget);
+    expect(find.text('Mark as picked up'), findsOneWidget);
+  });
 
   testWidgets(
     'switching from ACCEPTED to IN_TRANSIT swaps the polyline endpoint '
@@ -155,9 +176,9 @@ void main() {
 
       final result = await _pumpScreen(tester, initial: accepted);
 
-      fm.Polyline routePolyline() => result.map.polylines.first;
+      List<GeoPoint> routePolyline() => result.map.routeLines.first;
 
-      expect(routePolyline().points.last.latitude, 12.97);
+      expect(routePolyline().last.latitude, 12.97);
 
       result.active.applyExternalStatus(
         accepted.orderId,
@@ -166,120 +187,110 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 16));
 
-      expect(routePolyline().points.last.latitude, 12.93);
+      expect(routePolyline().last.latitude, 12.93);
     },
-    skip: true,
   );
 
-  testWidgets(
-    'IN_TRANSIT with missing customer coordinates surfaces the '
-    'error banner (Bug Fix - Requirements 2.2)',
-    (WidgetTester tester) async {
-      final DeliveryOrder inTransit = DeliveryOrder(
-        orderId: 'order-1',
-        orderNumber: 'ORD-001',
-        assignmentStatus: AssignmentStatus.inTransit,
-        totalAmount: 100,
-        paymentMethod: 'COD',
-        riderEarning: 50,
-        estimatedDuration: 10,
-        customerAddress: DeliveryAddress(
-          name: 'Customer',
-          address: 'Some address',
-        ),
-        storeAddress: DeliveryAddress(
-          name: 'Store',
-          address: 'Store address',
-          lat: 12.97,
-          lng: 77.59,
-        ),
-        items: const <DeliveryItem>[],
-      );
+  testWidgets('IN_TRANSIT with missing customer coordinates surfaces the '
+      'error banner (Bug Fix - Requirements 2.2)', (WidgetTester tester) async {
+    final DeliveryOrder inTransit = DeliveryOrder(
+      orderId: 'order-1',
+      orderNumber: 'ORD-001',
+      assignmentStatus: AssignmentStatus.inTransit,
+      totalAmount: 100,
+      paymentMethod: 'COD',
+      riderEarning: 50,
+      estimatedDuration: 10,
+      customerAddress: DeliveryAddress(
+        name: 'Customer',
+        address: 'Some address',
+      ),
+      storeAddress: DeliveryAddress(
+        name: 'Store',
+        address: 'Store address',
+        lat: 12.97,
+        lng: 77.59,
+      ),
+      items: const <DeliveryItem>[],
+    );
 
-      await _pumpScreen(tester, initial: inTransit);
+    await _pumpScreen(tester, initial: inTransit);
 
-      expect(find.text('Customer location unavailable - cannot navigate'), findsOneWidget);
-    },
-    skip: true,
-  );
+    expect(
+      find.text('Customer location unavailable - cannot navigate'),
+      findsOneWidget,
+    );
+  }, skip: true);
 
-  testWidgets(
-    'Navigate button is disabled when customer coordinates are null '
-    '(Requirements 2.3, 3.5)',
-    (WidgetTester tester) async {
-      final DeliveryOrder inTransit = DeliveryOrder(
-        orderId: 'order-1',
-        orderNumber: 'ORD-001',
-        assignmentStatus: AssignmentStatus.inTransit,
-        totalAmount: 100,
-        paymentMethod: 'COD',
-        riderEarning: 50,
-        estimatedDuration: 10,
-        customerAddress: DeliveryAddress(
-          name: 'Customer',
-          address: 'Some address',
-        ),
-        storeAddress: DeliveryAddress(
-          name: 'Store',
-          address: 'Store address',
-          lat: 12.97,
-          lng: 77.59,
-        ),
-        items: const <DeliveryItem>[],
-      );
+  testWidgets('Navigate button is disabled when customer coordinates are null '
+      '(Requirements 2.3, 3.5)', (WidgetTester tester) async {
+    final DeliveryOrder inTransit = DeliveryOrder(
+      orderId: 'order-1',
+      orderNumber: 'ORD-001',
+      assignmentStatus: AssignmentStatus.inTransit,
+      totalAmount: 100,
+      paymentMethod: 'COD',
+      riderEarning: 50,
+      estimatedDuration: 10,
+      customerAddress: DeliveryAddress(
+        name: 'Customer',
+        address: 'Some address',
+      ),
+      storeAddress: DeliveryAddress(
+        name: 'Store',
+        address: 'Store address',
+        lat: 12.97,
+        lng: 77.59,
+      ),
+      items: const <DeliveryItem>[],
+    );
 
-      await _pumpScreen(tester, initial: inTransit);
+    await _pumpScreen(tester, initial: inTransit);
 
-      final Finder navigateButton = find.widgetWithText(
-        MaterialButton,
-        'Navigate',
-      );
+    final Finder navigateButton = find.widgetWithText(
+      MaterialButton,
+      'Navigate',
+    );
 
-      expect(navigateButton, findsOneWidget);
-      final MaterialButton button = tester.widget(navigateButton);
-      expect(button.onPressed, isNull);
-    },
-    skip: true,
-  );
+    expect(navigateButton, findsOneWidget);
+    final MaterialButton button = tester.widget(navigateButton);
+    expect(button.onPressed, isNull);
+  }, skip: true);
 
-  testWidgets(
-    'Navigate button is enabled when customer coordinates are valid '
-    '(Preservation - Requirements 3.1, 3.5)',
-    (WidgetTester tester) async {
-      final DeliveryOrder inTransit = DeliveryOrder(
-        orderId: 'order-1',
-        orderNumber: 'ORD-001',
-        assignmentStatus: AssignmentStatus.inTransit,
-        totalAmount: 100,
-        paymentMethod: 'COD',
-        riderEarning: 50,
-        estimatedDuration: 10,
-        customerAddress: DeliveryAddress(
-          name: 'Customer',
-          address: 'Some address',
-          lat: 12.93,
-          lng: 77.62,
-        ),
-        storeAddress: DeliveryAddress(
-          name: 'Store',
-          address: 'Store address',
-          lat: 12.97,
-          lng: 77.59,
-        ),
-        items: const <DeliveryItem>[],
-      );
+  testWidgets('Navigate button is enabled when customer coordinates are valid '
+      '(Preservation - Requirements 3.1, 3.5)', (WidgetTester tester) async {
+    final DeliveryOrder inTransit = DeliveryOrder(
+      orderId: 'order-1',
+      orderNumber: 'ORD-001',
+      assignmentStatus: AssignmentStatus.inTransit,
+      totalAmount: 100,
+      paymentMethod: 'COD',
+      riderEarning: 50,
+      estimatedDuration: 10,
+      customerAddress: DeliveryAddress(
+        name: 'Customer',
+        address: 'Some address',
+        lat: 12.93,
+        lng: 77.62,
+      ),
+      storeAddress: DeliveryAddress(
+        name: 'Store',
+        address: 'Store address',
+        lat: 12.97,
+        lng: 77.59,
+      ),
+      items: const <DeliveryItem>[],
+    );
 
-      await _pumpScreen(tester, initial: inTransit);
+    await _pumpScreen(tester, initial: inTransit);
 
-      final Finder navigateButton = find.widgetWithText(
-        MaterialButton,
-        'Navigate',
-      );
+    final Finder navigateButton = find.widgetWithText(
+      MaterialButton,
+      'Navigate',
+    );
 
-      expect(navigateButton, findsOneWidget);
-      final MaterialButton button = tester.widget(navigateButton);
-      expect(button.onPressed, isNotNull);
-    },
-    skip: true,
-  );
+    expect(navigateButton, findsOneWidget);
+    final MaterialButton button = tester.widget(navigateButton);
+    expect(button.onPressed, isNotNull);
+  }, skip: true);
 }

@@ -40,7 +40,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _notificationsEnabled = true;
   bool _orderAlertsEnabled = true;
   _LocationPrecision _precision = _LocationPrecision.auto;
-  String _appVersion = '0.1.0 (1)';
+  String _appVersion = '0.3.0 (4)';
 
   /// Whether preferences have been loaded from disk. We gate the UI on
   /// this so we never write stale defaults before the read completes.

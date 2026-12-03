@@ -1,16 +1,13 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/widgets.dart';
-import 'package:flutter_map/flutter_map.dart' as fm;
-import 'package:latlong2/latlong.dart' as ll;
-
 import '../../../core/maps/geo.dart';
 import '../../../core/maps/geo_bounds.dart';
 import '../../../core/maps/geo_point.dart';
-import '../../../core/maps/marker_assets.dart';
-import '../../../core/maps/route_service.dart';
-import '../../../core/theme/app_colors.dart';
+import '../../../core/maps/ola_maps_service.dart';
+import '../../../core/maps/route_path.dart';
+import '../../../core/location/rider_location_provider.dart';
 import '../domain/assignment_status.dart';
 import '../domain/delivery_address.dart';
 import '../domain/delivery_order.dart';
@@ -25,19 +22,25 @@ class MarkerEntry {
   const MarkerEntry({
     required this.id,
     required this.position,
-    required this.marker,
+    this.rank,
+    this.bearing,
   });
 
   final String id;
   final GeoPoint position;
-  final fm.Marker marker;
+  final int? rank;
+  final double? bearing;
 
   @override
   bool operator ==(Object other) =>
-      other is MarkerEntry && other.id == id && other.position == position;
+      other is MarkerEntry &&
+      other.id == id &&
+      other.position == position &&
+      other.rank == rank &&
+      other.bearing == bearing;
 
   @override
-  int get hashCode => Object.hash(id, position);
+  int get hashCode => Object.hash(id, position, rank, bearing);
 }
 
 /// One entry in [ActiveDeliveryMapController.stops] — every in-transit
@@ -68,42 +71,90 @@ class DeliveryStopInfo {
   final double? distanceMeters;
 }
 
-/// One leg of the rider's planned route: [from] → [to]. [points] is the
-/// road-snapped polyline once [RouteService] resolves it, or the
-/// straight-line placeholder `[from, to]` until then — mirrors
-/// [RouteService.getRoute]'s own graceful-degradation contract so the
-/// map always has *something* to draw immediately.
-class _RouteLeg {
-  _RouteLeg({required this.from, required this.to, required this.points});
+typedef RiderTurn = ({
+  OlaRouteStep step,
+  double distanceMeters,
+  GeoPoint position,
+});
+typedef _PositionedManeuver = ({OlaRouteStep step, double offset});
 
-  final GeoPoint from;
-  final GeoPoint to;
-  final List<GeoPoint> points;
-}
+typedef RouteLookup = Future<OlaRoute?> Function(GeoPoint from, GeoPoint to);
 
-/// Owns marker / polyline / phase state for the active delivery
-/// map screen, including the road-snapped navigation polyline
-/// (rider → destination via OSRM).
+/// Tracks the active delivery pins, route and Ola driving estimates.
 class ActiveDeliveryMapController extends ChangeNotifier {
-  ActiveDeliveryMapController({
-    required MarkerAssets markerAssets,
-    RouteService? routeService,
-  })  : _markerAssets = markerAssets,
-        _routeService = routeService ?? RouteService();
+  ActiveDeliveryMapController({required RouteLookup routeLookup})
+    : _routeLookup = routeLookup;
 
-  final MarkerAssets _markerAssets;
-  final RouteService _routeService;
+  final RouteLookup _routeLookup;
 
   GeoPoint? get riderPosition => _riderPosition;
   GeoPoint? _riderPosition;
 
   Map<String, MarkerEntry> get markers => _markers;
   Map<String, MarkerEntry> _markers = const <String, MarkerEntry>{};
-  List<fm.Marker> get markerWidgets =>
-      _markers.values.map((MarkerEntry e) => e.marker).toList(growable: false);
+  List<List<GeoPoint>> get routeLines {
+    final match = _match;
+    if (!_riderMode || match == null) return _routeLines;
+    final remaining = _path!.remainingFrom(match.offsetMeters);
+    return remaining.length > 1 ? [remaining] : const [];
+  }
 
-  List<fm.Polyline> get polylines => _polylines;
-  List<fm.Polyline> _polylines = const <fm.Polyline>[];
+  List<List<GeoPoint>> _routeLines = const [];
+  bool get routeUnavailable => _routeUnavailable;
+  bool _routeUnavailable = false;
+
+  bool get riderMode => _riderMode;
+  bool _riderMode = false;
+  RoutePath? _path;
+  RouteMatch? _match;
+  RouteMatch? _previousMatch;
+  List<_PositionedManeuver> _maneuvers = const [];
+  RiderGpsFix? _fix;
+  Timer? _fixExpiry;
+  bool _gpsExpired = false;
+  int _offRouteFixes = 0;
+  bool _fetching = false;
+  DateTime? _requestedAt;
+
+  bool get hasReliableGps =>
+      _riderPosition != null &&
+      !_gpsExpired &&
+      (_fix?.accuracyMeters ?? 18) <= 45;
+  bool get isOnRoute => _match != null;
+  bool get hasManeuvers => _maneuvers.isNotEmpty;
+  bool get routing => _fetching;
+  double? get routeBearing => _match?.bearing;
+  GeoPoint? get cameraTarget {
+    final match = _match;
+    return match == null
+        ? (hasReliableGps ? _riderPosition : null)
+        : _path!.pointAt(match.offsetMeters + 38);
+  }
+
+  RiderTurn? get nextTurn {
+    final match = _match;
+    final path = _path;
+    final route = _routes.firstOrNull;
+    if (match == null || path == null || route == null || path.length <= 0)
+      return null;
+    for (final maneuver in _maneuvers) {
+      if (maneuver.offset + 6 < match.offsetMeters) continue;
+      final remaining = math.max(0.0, maneuver.offset - match.offsetMeters);
+      return (
+        step: maneuver.step,
+        distanceMeters: remaining * route.distanceMeters / path.length,
+        position: path.pointAt(maneuver.offset),
+      );
+    }
+    return null;
+  }
+
+  double get _remainingFraction {
+    final match = _match;
+    final path = _path;
+    if (match == null || path == null || path.length <= 0) return 1;
+    return (1 - match.offsetMeters / path.length).clamp(0, 1);
+  }
 
   /// Every in-transit batch order (including the focused one), ranked by
   /// live distance from the rider — closest first. Empty unless
@@ -139,39 +190,35 @@ class ActiveDeliveryMapController extends ChangeNotifier {
 
   /// Distance in metres from the rider to the active destination.
   /// `null` when either side is unknown.
-  double? get distanceMeters => _distanceMeters;
+  double? get distanceMeters {
+    final distance = _distanceMeters;
+    return _riderMode && distance != null
+        ? distance * _remainingFraction
+        : distance;
+  }
+
   double? _distanceMeters;
 
-  /// Estimated travel time in minutes, computed from the road
-  /// polyline length divided by an assumed 25 km/h average city
-  /// speed. `null` when no route is loaded.
-  int? get etaMinutes => _etaMinutes;
+  /// Ola's driving duration for the next stop, rounded up to minutes.
+  int? get etaMinutes {
+    final seconds = _routes.firstOrNull?.durationSeconds;
+    return _riderMode && seconds != null
+        ? (seconds * _remainingFraction / 60).ceil()
+        : _etaMinutes;
+  }
+
   int? _etaMinutes;
 
   String? _currentOrderId;
-
-  /// The rider's full planned route as a sequence of legs — rider →
-  /// stop 1 → stop 2 → … Single-order trips simply have one leg, so
-  /// this subsumes what used to be a dedicated single-destination
-  /// cache. Road-snapped as [_maybeRefreshLegs] resolves each leg;
-  /// straight-line placeholders otherwise.
-  List<_RouteLeg> _legs = const <_RouteLeg>[];
-
-  /// Rider position / destination set the last leg fetch was issued
-  /// for — lets [_maybeRefreshLegs] skip redundant network calls when
-  /// nothing meaningful has changed.
-  GeoPoint? _legsFetchOrigin;
-  List<GeoPoint> _legsFetchDestinations = const <GeoPoint>[];
-
-  /// Bumped on every [_maybeRefreshLegs] call so a slow, superseded
-  /// fetch can detect it's stale and discard its result instead of
-  /// clobbering a newer one (the plan or rider position can change
-  /// again while a fetch is still in flight).
-  int _legsFetchToken = 0;
+  GeoPoint? _routeOrigin;
+  List<GeoPoint> _routeDestinations = const [];
+  List<OlaRoute?> _routes = const [];
+  int _routeRequest = 0;
+  Timer? _routeRetry;
 
   static const double _riderMoveThresholdMeters = 5;
   static const double _routeRefetchThresholdMeters = 50;
-  static const double _averageSpeedKmh = 25.0;
+  static const Duration _routeRetryDelay = Duration(seconds: 20);
 
   // ---------------------------------------------------------------------------
   // Public mutations
@@ -181,6 +228,29 @@ class ActiveDeliveryMapController extends ChangeNotifier {
     if (_showRecenterButton == value) return;
     _showRecenterButton = value;
     notifyListeners();
+  }
+
+  void setRiderMode(bool enabled) {
+    if (_riderMode == enabled) return;
+    _riderMode = enabled;
+    _updateRoute();
+    _updateMarkers();
+    notifyListeners();
+  }
+
+  void updateGps(RiderGpsFix fix) {
+    _fix = fix;
+    _gpsExpired = false;
+    _fixExpiry?.cancel();
+    final remaining =
+        const Duration(seconds: 35) - DateTime.now().difference(fix.timestamp);
+    _fixExpiry = Timer(remaining, () {
+      _gpsExpired = true;
+      _match = null;
+      _updateMarkers();
+      notifyListeners();
+    });
+    updateRiderPosition(fix.position, fromGps: true);
   }
 
   void applyOrder(
@@ -214,8 +284,9 @@ class ActiveDeliveryMapController extends ChangeNotifier {
     switch (order.assignmentStatus) {
       case AssignmentStatus.assigned:
       case AssignmentStatus.accepted:
-        nextPhase =
-            resolvedStore == null ? LocationPhase.none : LocationPhase.toStore;
+        nextPhase = resolvedStore == null
+            ? LocationPhase.none
+            : LocationPhase.toStore;
       case AssignmentStatus.inTransit:
         nextPhase = resolvedCustomer == null
             ? LocationPhase.none
@@ -229,56 +300,95 @@ class ActiveDeliveryMapController extends ChangeNotifier {
     _customerPosition = resolvedCustomer;
     _customerLocationApproximate = customerLocationMissing;
     _phase = nextPhase;
+    if (nextPhase == LocationPhase.none) _riderMode = false;
 
     _recomputeStops();
-    _markers = <String, MarkerEntry>{
-      ..._buildMarkers(
-        rider: _riderPosition,
-        store: resolvedStore,
-        customer: resolvedCustomer,
-      ),
-      ..._buildStopMarkers(),
-    };
-    _recomputeRoute();
-    _phaseBounds = _computePhaseBounds(_riderPosition, _plannedDestinations);
-    _recomputeDistanceAndEta();
-    _polylines = _buildPolylinesFromLegs();
+    _updateRoute();
+    _updateMarkers();
 
     if (orderChanged) {
       _showRecenterButton = false;
     }
 
     notifyListeners();
-
-    // Fire-and-forget road-route fetch; updates the polyline as OSRM
-    // resolves each leg.
-    unawaited(_maybeRefreshLegs());
   }
 
-  void updateRiderPosition(GeoPoint next) {
-    final GeoPoint? prev = _riderPosition;
-    if (prev != null) {
-      final double meters = Geo.distanceMeters(prev, next);
-      if (meters < _riderMoveThresholdMeters) return;
+  void updateRiderPosition(GeoPoint? next, {bool fromGps = false}) {
+    if (next != null && !next.isValid) return;
+    final prev = _riderPosition;
+    if (!fromGps) {
+      _fix = null;
+      _gpsExpired = false;
+      _fixExpiry?.cancel();
     }
+    if (_fix != null &&
+        DateTime.now().difference(_fix!.timestamp) >
+            const Duration(seconds: 35)) {
+      _gpsExpired = true;
+    }
+    if (prev == next && !fromGps) return;
+    if (!fromGps &&
+        prev != null &&
+        next != null &&
+        Geo.distanceMeters(prev, next) < _riderMoveThresholdMeters)
+      return;
+
     _riderPosition = next;
-
     _recomputeStops();
-    _markers = <String, MarkerEntry>{
-      ..._buildMarkers(
-        rider: next,
-        store: _storePosition,
-        customer: _customerPosition,
-      ),
-      ..._buildStopMarkers(),
-    };
-    _recomputeRoute();
-    _phaseBounds = _computePhaseBounds(next, _plannedDestinations);
-    _recomputeDistanceAndEta();
-    _polylines = _buildPolylinesFromLegs();
+    _updateMatch();
+    _offRouteFixes = _path != null && hasReliableGps && _match == null
+        ? _offRouteFixes + 1
+        : 0;
+    _updateRoute();
+    _updateMarkers();
     notifyListeners();
+  }
 
-    unawaited(_maybeRefreshLegs());
+  void _updateMarkers() {
+    final match = _match;
+    final raw = _gpsExpired ? null : _riderPosition;
+    final turn = _riderMode ? nextTurn : null;
+    _markers = {
+      if (match != null)
+        'rider': MarkerEntry(
+          id: 'rider',
+          position: match.position,
+          bearing: match.bearing,
+        )
+      else if (raw != null)
+        'rider': MarkerEntry(id: 'gps', position: raw),
+      if (_storePosition case final store?)
+        'store': MarkerEntry(id: 'store', position: store),
+      if (_customerPosition case final customer?)
+        'customer': MarkerEntry(id: 'customer', position: customer),
+      if (turn != null)
+        'maneuver': MarkerEntry(id: 'maneuver', position: turn.position),
+      if (!_riderMode) ..._buildStopMarkers(),
+    };
+  }
+
+  void _updateMatch() {
+    _match = null;
+    final path = _path;
+    final raw = _riderPosition;
+    if (path == null || raw == null || !hasReliableGps) return;
+    final accuracy = _fix?.accuracyMeters ?? 18;
+    final previous = _previousMatch;
+    final prior = previous?.offsetMeters;
+    final travel = previous == null
+        ? 0.0
+        : Geo.distanceMeters(raw, previous.position);
+    _match = path.project(
+      raw,
+      withinMeters: (accuracy + 9).clamp(12, 43),
+      minOffset: prior == null ? 0 : math.max(0, prior - 30),
+      maxOffset: prior == null
+          ? double.infinity
+          : prior + math.max(42, travel + 35),
+      preferredOffset: prior ?? 0,
+      travelBearing: _fix?.travelBearing,
+    );
+    if (_match != null) _previousMatch = _match;
   }
 
   // ---------------------------------------------------------------------------
@@ -298,7 +408,7 @@ class ActiveDeliveryMapController extends ChangeNotifier {
         final GeoPoint? store = _storePosition;
         return store == null ? const <GeoPoint>[] : <GeoPoint>[store];
       case LocationPhase.toCustomer:
-        if (_stops.length > 1) {
+        if (!_riderMode && _stops.length > 1) {
           return _stops
               .map((DeliveryStopInfo s) => s.position)
               .toList(growable: false);
@@ -310,79 +420,155 @@ class ActiveDeliveryMapController extends ChangeNotifier {
     }
   }
 
-  /// Rebuilds [_legs] for the current rider position / planned stops,
-  /// reusing already-fetched road points for any leg whose endpoints
-  /// haven't changed (so a GPS tick doesn't flash the polyline back to
-  /// a straight line every time). New/changed legs start as straight-
-  /// line placeholders until [_maybeRefreshLegs] resolves them.
-  void _recomputeRoute() {
-    final GeoPoint? rider = _riderPosition;
-    final List<GeoPoint> destinations = _plannedDestinations;
-    if (rider == null || destinations.isEmpty) {
-      _legs = const <_RouteLeg>[];
+  void _updateRoute() {
+    final rider = _riderPosition;
+    final destinations = _plannedDestinations;
+    final destinationsChanged = !listEquals(_routeDestinations, destinations);
+    if (rider == null || destinations.isEmpty || destinationsChanged) {
+      _routeRequest++;
+      _routeRetry?.cancel();
+      _routeOrigin = null;
+      _routeDestinations = destinations;
+      _routes = const [];
+      _fetching = false;
+      _path = null;
+      _match = null;
+      _previousMatch = null;
+      _maneuvers = const [];
+      _offRouteFixes = 0;
+      _routeUnavailable = false;
+      _showRoutes();
+    }
+    _phaseBounds = _computePhaseBounds(rider, destinations);
+    if (rider == null ||
+        destinations.isEmpty ||
+        _gpsExpired ||
+        (_riderMode && _fetching))
+      return;
+    final last = _routeOrigin;
+    if (last == null) {
+      unawaited(_refreshRoute(rider, destinations));
       return;
     }
-
-    final List<GeoPoint> points = <GeoPoint>[rider, ...destinations];
-    final List<_RouteLeg> next = <_RouteLeg>[];
-    for (int i = 0; i < points.length - 1; i++) {
-      final GeoPoint from = points[i];
-      final GeoPoint to = points[i + 1];
-      final _RouteLeg? existing = i < _legs.length ? _legs[i] : null;
-      final bool reusable =
-          existing != null && existing.from == from && existing.to == to;
-      next.add(
-        _RouteLeg(
-          from: from,
-          to: to,
-          points: reusable ? existing.points : <GeoPoint>[from, to],
-        ),
-      );
+    final moved = Geo.distanceMeters(last, rider);
+    if (_riderMode && _path != null) {
+      final elapsed = DateTime.now().difference(_requestedAt!);
+      if (_offRouteFixes >= 2 && moved >= 15 && elapsed.inSeconds >= 6) {
+        unawaited(_refreshRoute(rider, destinations));
+      }
+    } else if (moved >= _routeRefetchThresholdMeters) {
+      unawaited(_refreshRoute(rider, destinations));
     }
-    _legs = next;
   }
 
-  /// Fetches real road-snapped geometry for every leg in [_legs],
-  /// skipped entirely when neither the destination plan nor the
-  /// rider's position has meaningfully changed since the last fetch
-  /// (mirrors the old single-leg drift/dest-change guard).
-  Future<void> _maybeRefreshLegs() async {
-    final GeoPoint? rider = _riderPosition;
-    final List<GeoPoint> destinations = _plannedDestinations;
-    if (rider == null || destinations.isEmpty) {
-      _legsFetchOrigin = null;
-      _legsFetchDestinations = const <GeoPoint>[];
-      return;
-    }
-
-    final bool destinationsChanged =
-        !listEquals(_legsFetchDestinations, destinations);
-    final bool riderDrifted = _legsFetchOrigin == null ||
-        Geo.distanceMeters(_legsFetchOrigin!, rider) >=
-            _routeRefetchThresholdMeters;
-    if (!destinationsChanged && !riderDrifted) return;
-
-    final int token = ++_legsFetchToken;
-    _legsFetchOrigin = rider;
-    _legsFetchDestinations = List<GeoPoint>.of(destinations);
-
-    final List<GeoPoint> points = <GeoPoint>[rider, ...destinations];
-    final List<List<GeoPoint>> fetched = await Future.wait(<Future<List<GeoPoint>>>[
-      for (int i = 0; i < points.length - 1; i++)
-        _routeService.getRoute(points[i], points[i + 1]),
+  Future<void> _refreshRoute(
+    GeoPoint rider,
+    List<GeoPoint> destinations,
+  ) async {
+    _routeRetry?.cancel();
+    final request = ++_routeRequest;
+    _fetching = true;
+    _requestedAt = DateTime.now();
+    final sameDestinations = listEquals(_routeDestinations, destinations);
+    _routeOrigin = rider;
+    _routeDestinations = destinations;
+    final points = [rider, ...destinations];
+    final routes = await Future.wait([
+      for (var i = 0; i < destinations.length; i++)
+        if (i > 0 &&
+            sameDestinations &&
+            i < _routes.length &&
+            _routes[i] != null)
+          Future.value(_routes[i])
+        else
+          _getRoute(points[i], points[i + 1]),
     ]);
-
-    // A newer fetch superseded this one (plan or position changed again
-    // while OSRM was thinking) — discard rather than clobber fresher state.
-    if (token != _legsFetchToken) return;
-
-    _legs = <_RouteLeg>[
-      for (int i = 0; i < points.length - 1; i++)
-        _RouteLeg(from: points[i], to: points[i + 1], points: fetched[i]),
-    ];
-    _recomputeDistanceAndEta();
-    _polylines = _buildPolylinesFromLegs();
+    if (request != _routeRequest) return;
+    _fetching = false;
+    _routes = routes;
+    _path = routes.firstOrNull == null ? null : RoutePath(routes.first!.points);
+    _previousMatch = null;
+    _offRouteFixes = 0;
+    _positionManeuvers();
+    _updateMatch();
+    _updateMarkers();
+    _routeUnavailable = routes.any((route) => route == null);
+    _showRoutes();
+    _phaseBounds = _computePhaseBounds(_riderPosition, destinations);
     notifyListeners();
+    if (_routeUnavailable) {
+      _routeRetry = Timer(_routeRetryDelay, () {
+        final latest = _riderPosition;
+        if (latest != null && !_gpsExpired) {
+          unawaited(_refreshRoute(latest, destinations));
+          notifyListeners();
+        }
+      });
+    }
+  }
+
+  Future<OlaRoute?> _getRoute(GeoPoint from, GeoPoint to) async {
+    try {
+      return await _routeLookup(from, to);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _positionManeuvers() {
+    final path = _path;
+    final route = _routes.firstOrNull;
+    final next = <_PositionedManeuver>[];
+    if (path != null && route != null && path.length > 0) {
+      var last = 0.0;
+      for (final step in route.steps) {
+        final scaled = step.offsetMeters == null || route.distanceMeters <= 0
+            ? null
+            : step.offsetMeters! * path.length / route.distanceMeters;
+        final fixed = path.project(
+          step.position,
+          withinMeters: 28,
+          minOffset: scaled == null ? last : math.max(last, scaled - 160),
+          preferredOffset: scaled ?? last,
+          maxOffset: scaled == null ? double.infinity : scaled + 160,
+        );
+        if (fixed == null) continue;
+        last = fixed.offsetMeters;
+        if (!const {'depart', 'continue', 'straight'}.contains(step.maneuver)) {
+          next.add((step: step, offset: last));
+        }
+      }
+    }
+    _maneuvers = next;
+  }
+
+  void _showRoutes() {
+    _routeLines = [
+      for (final route in _routes)
+        if (route != null) route.points,
+    ];
+    final next = _routes.firstOrNull;
+    _distanceMeters = next?.distanceMeters;
+    _etaMinutes = next == null ? null : (next.durationSeconds / 60).ceil();
+  }
+
+  /// Road distance along the displayed route from the rider to this stop.
+  double? roadDistanceToStop(int rank) {
+    if (rank < 1 || rank > _routes.length) return null;
+    var total = 0.0;
+    for (final leg in _routes.take(rank)) {
+      if (leg == null) return null;
+      total += leg.distanceMeters;
+    }
+    return total;
+  }
+
+  @override
+  void dispose() {
+    _routeRequest++;
+    _routeRetry?.cancel();
+    _fixExpiry?.cancel();
+    super.dispose();
   }
 
   /// Re-sequences [_lastBatch]'s in-transit orders into a real
@@ -399,8 +585,10 @@ class ActiveDeliveryMapController extends ChangeNotifier {
               o.customerPoint != null,
         )
         .toList();
-    final List<DeliveryOrder> sequenced =
-        DeliveryOrder.sequenceRoute(inTransit, _riderPosition);
+    final List<DeliveryOrder> sequenced = DeliveryOrder.sequenceRoute(
+      inTransit,
+      _riderPosition,
+    );
 
     final List<DeliveryStopInfo> next = <DeliveryStopInfo>[];
     for (int i = 0; i < sequenced.length; i++) {
@@ -421,115 +609,15 @@ class ActiveDeliveryMapController extends ChangeNotifier {
     _stops = next;
   }
 
-  /// Numbered pins for every stop in [_stops] except the focused one —
-  /// that destination already has its own black "customer" marker.
-  Map<String, MarkerEntry> _buildStopMarkers() {
-    final Map<String, MarkerEntry> out = <String, MarkerEntry>{};
-    for (final DeliveryStopInfo stop in _stops) {
-      if (stop.isFocused) continue;
-      final String key = 'stop:${stop.order.orderId}';
-      out[key] = MarkerEntry(
-        id: key,
-        position: stop.position,
-        marker: fm.Marker(
-          key: ValueKey<String>(key),
-          point: stop.position.toLatLng(),
-          width: MarkerAssets.otherSizeDp,
-          height: MarkerAssets.otherSizeDp,
-          alignment: Alignment.center,
-          child: _markerAssets.stopMarker(stop.rank),
+  Map<String, MarkerEntry> _buildStopMarkers() => {
+    for (final stop in _stops)
+      if (!stop.isFocused)
+        'stop:${stop.order.orderId}': MarkerEntry(
+          id: 'stop:${stop.order.orderId}',
+          position: stop.position,
+          rank: stop.rank,
         ),
-      );
-    }
-    return out;
-  }
-
-  Map<String, MarkerEntry> _buildMarkers({
-    required GeoPoint? rider,
-    required GeoPoint? store,
-    required GeoPoint? customer,
-  }) {
-    final Map<String, MarkerEntry> out = <String, MarkerEntry>{};
-    if (rider != null) {
-      out['rider'] = MarkerEntry(
-        id: 'rider',
-        position: rider,
-        marker: fm.Marker(
-          key: const ValueKey<String>('rider'),
-          point: rider.toLatLng(),
-          width: MarkerAssets.riderSizeDp,
-          height: MarkerAssets.riderSizeDp,
-          alignment: Alignment.center,
-          child: _markerAssets.riderMarker(),
-        ),
-      );
-    }
-    if (store != null) {
-      out['store'] = MarkerEntry(
-        id: 'store',
-        position: store,
-        marker: fm.Marker(
-          key: const ValueKey<String>('store'),
-          point: store.toLatLng(),
-          width: MarkerAssets.otherSizeDp,
-          height: MarkerAssets.otherSizeDp,
-          alignment: Alignment.center,
-          child: _markerAssets.storeMarker(),
-        ),
-      );
-    }
-    if (customer != null) {
-      out['customer'] = MarkerEntry(
-        id: 'customer',
-        position: customer,
-        marker: fm.Marker(
-          key: const ValueKey<String>('customer'),
-          point: customer.toLatLng(),
-          width: MarkerAssets.otherSizeDp,
-          height: MarkerAssets.otherSizeDp,
-          alignment: Alignment.center,
-          child: _markerAssets.customerMarker(),
-        ),
-      );
-    }
-    return out;
-  }
-
-  /// Concatenates every leg in [_legs] into one continuous polyline —
-  /// the rider's full planned journey (rider → stop 1 → stop 2 → …),
-  /// not just the next hop. Adjacent legs share an endpoint, so that
-  /// shared point is only emitted once.
-  List<fm.Polyline> _buildPolylinesFromLegs() {
-    if (_legs.isEmpty) return const <fm.Polyline>[];
-
-    final List<GeoPoint> combined = <GeoPoint>[];
-    for (final _RouteLeg leg in _legs) {
-      if (leg.points.isEmpty) continue;
-      if (combined.isNotEmpty && leg.points.first == combined.last) {
-        combined.addAll(leg.points.skip(1));
-      } else {
-        combined.addAll(leg.points);
-      }
-    }
-    if (combined.length < 2) return const <fm.Polyline>[];
-
-    final List<ll.LatLng> latLngs =
-        combined.map((GeoPoint p) => p.toLatLng()).toList(growable: false);
-
-    return <fm.Polyline>[
-      // Soft white halo so the route stays readable on busy tiles.
-      fm.Polyline(
-        points: latLngs,
-        color: AppColors.white.withValues(alpha: 0.85),
-        strokeWidth: 9,
-      ),
-      fm.Polyline(
-        points: latLngs,
-        color: AppColors.mapBlue,
-        strokeWidth: 5,
-      ),
-    ];
-  }
+  };
 
   /// Bounding box around the rider and every planned destination, so
   /// the camera can fit the *whole* route on screen when it's freshly
@@ -539,6 +627,7 @@ class ActiveDeliveryMapController extends ChangeNotifier {
     final List<GeoPoint> points = <GeoPoint>[
       ?rider,
       ...destinations,
+      for (final line in _routeLines) ...line,
     ];
     if (points.isEmpty) return null;
     if (points.length == 1) return Geo.inflatePoint(points.first);
@@ -557,31 +646,5 @@ class ActiveDeliveryMapController extends ChangeNotifier {
       southwest: GeoPoint(minLat, minLng),
       northeast: GeoPoint(maxLat, maxLng),
     );
-  }
-
-  /// Distance/ETA reflect the *immediate next leg* only (rider → the
-  /// closest upcoming stop) — what the top-bar stat is actually for —
-  /// even when [_legs] holds the rider's whole multi-stop plan.
-  void _recomputeDistanceAndEta() {
-    if (_legs.isEmpty) {
-      _distanceMeters = null;
-      _etaMinutes = null;
-      return;
-    }
-    final _RouteLeg firstLeg = _legs.first;
-    final double meters = firstLeg.points.length >= 2
-        ? _polylineLengthMeters(firstLeg.points)
-        : Geo.distanceMeters(firstLeg.from, firstLeg.to);
-    _distanceMeters = meters;
-    final double minutes = (meters / 1000.0) / _averageSpeedKmh * 60.0;
-    _etaMinutes = minutes < 1 ? 1 : minutes.ceil().clamp(1, 999);
-  }
-
-  static double _polylineLengthMeters(List<GeoPoint> pts) {
-    double total = 0;
-    for (int i = 1; i < pts.length; i++) {
-      total += Geo.distanceMeters(pts[i - 1], pts[i]);
-    }
-    return total;
   }
 }

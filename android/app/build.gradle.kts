@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
@@ -5,6 +7,14 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
     id("com.google.gms.google-services")
 }
+
+val releaseProperties = rootProject.file("key.properties")
+val releaseKeys = Properties().apply {
+    if (releaseProperties.isFile) {
+        releaseProperties.inputStream().use { load(it) }
+    }
+}
+val qaReleaseApk = providers.environmentVariable("BAKALOO_RIDER_QA_APK").orNull == "1"
 
 android {
     namespace = "com.grolin.rider"
@@ -32,7 +42,18 @@ android {
         versionName = flutter.versionName
     }
 
-    // Three flavors. All point at the same live backend (https://grolin.shotlin.in).
+    signingConfigs {
+        if (releaseProperties.isFile) {
+            create("riderUpload") {
+                storeFile = rootProject.file(releaseKeys.getProperty("storeFile"))
+                storePassword = releaseKeys.getProperty("storePassword")
+                keyAlias = releaseKeys.getProperty("keyAlias")
+                keyPassword = releaseKeys.getProperty("keyPassword")
+            }
+        }
+    }
+
+    // Three flavors. All point at the same live backend (https://api.bakaloo.in).
     // They differ only in app id suffix, app name, and a BuildConfig flag the
     // Dart side can read via --dart-define=FLAVOR=...
     flavorDimensions += "env"
@@ -42,25 +63,23 @@ android {
             applicationIdSuffix = ".dev"
             versionNameSuffix = "-dev"
             resValue("string", "app_name", "Bakaloo Rider Dev")
+            signingConfig = signingConfigs.getByName("debug")
         }
         create("staging") {
             dimension = "env"
             applicationIdSuffix = ".staging"
             versionNameSuffix = "-staging"
             resValue("string", "app_name", "Bakaloo Rider Staging")
+            signingConfig = signingConfigs.getByName("debug")
         }
         create("prod") {
             dimension = "env"
             resValue("string", "app_name", "Bakaloo Rider")
+            signingConfig = signingConfigs.findByName("riderUpload")
+                ?: if (qaReleaseApk) signingConfigs.getByName("debug") else null
         }
     }
 
-    buildTypes {
-        release {
-            // Debug-signed for now so `flutter run --release` works during development.
-            signingConfig = signingConfigs.getByName("debug")
-        }
-    }
 }
 
 flutter {

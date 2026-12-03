@@ -1,5 +1,4 @@
 import 'package:flutter/foundation.dart';
-import 'package:flutter_map/flutter_map.dart' as fm;
 
 import 'geo_point.dart';
 
@@ -26,13 +25,6 @@ class GeoBounds {
         southwest.longitude <= p.longitude &&
         p.longitude <= northeast.longitude;
   }
-
-  /// Convert to flutter_map's [fm.LatLngBounds] for `fitCamera` /
-  /// `CameraFit.bounds`.
-  fm.LatLngBounds toLatLngBounds() => fm.LatLngBounds(
-        southwest.toLatLng(),
-        northeast.toLatLng(),
-      );
 
   @override
   bool operator ==(Object other) =>

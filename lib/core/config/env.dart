@@ -20,13 +20,12 @@ class Env {
     required this.socketBaseUrl,
     required this.flavor,
     required this.enableDevAffordances,
-    this.tileUrlTemplate = _defaultTileUrlTemplate,
   });
 
   /// Builds the canonical [Env] for [flavor].
   ///
-  /// Both REST and Socket.IO point at the live SHOTLIN grocery backend at
-  /// `https://grolin.shotlin.in`. There is no localhost or staging variant:
+  /// Both REST and Socket.IO point at the Bakaloo production backend at
+  /// `https://api.bakaloo.in`. There is no localhost or staging variant:
   /// the QA flavor exists for app-side gating, not transport switching.
   factory Env.forFlavor(AppFlavor flavor) {
     return Env(
@@ -34,24 +33,15 @@ class Env {
       socketBaseUrl: _liveSocketBaseUrl,
       flavor: flavor,
       enableDevAffordances: flavor.isDev,
-      tileUrlTemplate: _defaultTileUrlTemplate,
     );
   }
 
-  /// OSM raster tile URL template used by the on-device tile cache.
-  /// Free public OSM endpoint; replaceable per flavor.
-  final String tileUrlTemplate;
-
-  /// Default OpenStreetMap raster tile endpoint.
-  static const String _defaultTileUrlTemplate =
-      'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-
-  /// REST API root, e.g. `https://grolin.shotlin.in/api/v1`.
+  /// REST API root, e.g. `https://api.bakaloo.in/api/v1`.
   ///
   /// All authenticated and unauthenticated calls go through this base.
   final String apiBaseUrl;
 
-  /// Socket.IO endpoint root, e.g. `https://grolin.shotlin.in`.
+  /// Socket.IO endpoint root, e.g. `https://api.bakaloo.in`.
   ///
   /// The Socket.IO client is configured with `transports: ['websocket']`
   /// against this URL.
@@ -92,18 +82,12 @@ class Env {
         other.apiBaseUrl == apiBaseUrl &&
         other.socketBaseUrl == socketBaseUrl &&
         other.flavor == flavor &&
-        other.enableDevAffordances == enableDevAffordances &&
-        other.tileUrlTemplate == tileUrlTemplate;
+        other.enableDevAffordances == enableDevAffordances;
   }
 
   @override
-  int get hashCode => Object.hash(
-        apiBaseUrl,
-        socketBaseUrl,
-        flavor,
-        enableDevAffordances,
-        tileUrlTemplate,
-      );
+  int get hashCode =>
+      Object.hash(apiBaseUrl, socketBaseUrl, flavor, enableDevAffordances);
 
   @override
   String toString() {

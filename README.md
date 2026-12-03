@@ -6,8 +6,8 @@ Flutter delivery-partner app for the Bakaloo grocery platform.
 
 The app talks to the live Bakaloo backend over HTTPS:
 
-- REST: `https://grolin.shotlin.in/api/v1`
-- Socket.IO: `https://grolin.shotlin.in`
+- REST: `https://api.bakaloo.in/api/v1`
+- Socket.IO: `https://api.bakaloo.in`
 
 There is no localhost or staging environment for this build; all flavors
 target the live host. Cleartext traffic is disallowed everywhere.
@@ -90,43 +90,24 @@ flutter test
 Property-based tests for the five correctness properties live under
 `test/properties/` and use [`glados`](https://pub.dev/packages/glados).
 
-## Google Maps API key
+## Ola Maps
 
-The active-delivery map screen renders Google Maps tiles, so the build
-needs a Google Maps API key for each platform. The repo intentionally
-does not ship a key — provide your own per the steps below.
+The delivery map renders the Ola vector style in MapLibre, the same native
+renderer used by the Bakaloo customer app. The authenticated production
+API supplies the style URL, road geometry, driving distance and duration,
+and reverse geocoding under `/api/v1/maps/ola`. The dashboard manages
+the Ola integration and supplies the map configuration at runtime.
 
-### Android
+## Android release signing
 
-The Android Maps SDK reads its key from the `MAPS_API_KEY` manifest
-placeholder. `android/app/build.gradle.kts` looks the value up in this
-priority order:
-
-1. The `MAPS_API_KEY` Gradle property (e.g. set in `android/local.properties`).
-2. The `MAPS_API_KEY` environment variable.
-3. Empty string (Maps tiles will refuse to render).
-
-Pick whichever knob fits your workflow:
+Add the existing rider upload keystore through the ignored
+`android/key.properties` file. Set `storeFile` (relative to `android/`
+or absolute), `storePassword`, `keyAlias`, and `keyPassword`.
 
 ```bash
-# Local dev: persist in android/local.properties so every build picks it up
-echo "MAPS_API_KEY=AIza..." >> android/local.properties
-
-# One-off build via env var
-MAPS_API_KEY=AIza... flutter run --flavor dev --dart-define=FLAVOR=dev
-
-# CI: pass it through gradle property
-flutter build apk --flavor prod --dart-define=FLAVOR=prod \
-  -PMAPS_API_KEY=$MAPS_API_KEY
+flutter build appbundle --flavor prod --dart-define=FLAVOR=prod --release
 ```
 
-The placeholder is substituted into
-`android/app/src/main/AndroidManifest.xml` as the
-`<meta-data android:name="com.google.android.geo.API_KEY">` value.
-
-### iOS
-
-The iOS Maps SDK is initialised via `GMSServices.provideAPIKey(...)`
-inside `ios/Runner/AppDelegate.swift`. The committed source uses a
-literal placeholder (`YOUR_IOS_KEY`) — swap it for your own key locally
-or via a build-time substitution that lives outside the repo.
+To build an installable APK for internal testing without the upload key,
+prefix the production APK build command with `BAKALOO_RIDER_QA_APK=1`.
+This uses Android debug signing when the upload key is absent.

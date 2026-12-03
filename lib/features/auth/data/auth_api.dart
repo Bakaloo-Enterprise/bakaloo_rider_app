@@ -11,7 +11,7 @@ import '../domain/auth_session.dart';
 /// [AuthRepository]'s job) and it does NOT touch persistent storage.
 ///
 /// All paths are relative to [ApiClient.baseUrl] (which the bootstrap
-/// pins to `https://grolin.shotlin.in/api/v1`).
+/// pins to `https://api.bakaloo.in/api/v1`).
 class AuthApi {
   /// Wraps the supplied [client].
   AuthApi(this._client);

@@ -152,7 +152,7 @@ class NotificationService {
       title: notification.title ?? 'Bakaloo Rider',
       body: notification.body ?? '',
       notificationDetails: details,
-      payload: message.data['type'],
+      payload: message.data['type']?.toString(),
     );
   }
 
